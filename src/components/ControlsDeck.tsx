@@ -11,6 +11,7 @@ import { AeroCalibration } from '../lib/calibration';
 import type { SharedGlbModelDoc } from '../lib/airfoilRepository.ts';
 import { CustomGlbAsset, GlbUploader, MeshPcaAnalysis } from './GlbUploader';
 import { PrecisionSlider } from './PrecisionSlider';
+import { AeroSpinner } from './AeroSpinner';
 import {
   AirplaneTilt,
   Wind,
@@ -709,9 +710,9 @@ export const ControlsDeck: React.FC<ControlsDeckProps> = ({
                 role="status"
                 aria-live="polite"
                 title={processingEffectLabel || 'Applying effect…'}
-                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--accent-light)] border border-[#1769AA]/25 text-[10px] font-mono font-semibold text-[#1769AA] shrink-0"
+                className="inline-flex items-center gap-1.5 pl-1.5 text-[11px] font-mono font-semibold text-[#1769AA] shrink-0 whitespace-nowrap"
               >
-                <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-[#1769AA]/30 border-t-[#1769AA] animate-spin shrink-0" />
+                <AeroSpinner size="xs" tone="light" />
                 <span className="hidden sm:inline">Updating</span>
               </span>
             )}

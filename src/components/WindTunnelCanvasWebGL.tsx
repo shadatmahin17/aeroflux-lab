@@ -33,6 +33,7 @@ import { AeroCalibration, formatModelClassLabel } from '../lib/calibration';
 import { CustomGlbAsset, buildOrientedCustomGlbRoot } from './GlbUploader';
 import { windTunnelAudio } from '../utils/audio';
 import { createSafeWebGLRenderer } from '../utils/webglSupport';
+import { AeroProcessingHud, AeroSpinner } from './AeroSpinner';
 import {
   Warning,
   SpeakerHigh,
@@ -2412,15 +2413,15 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
 
       {/* Model Loading Spinner / Progress */}
       {modelLoading && !webglUnavailable && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0D1114]/90 gap-3.5 z-20">
-          <div className="w-12 h-12 rounded-full border-2 border-slate-700 border-t-[#38bdf8] animate-spin" />
+        <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0D1114]/92 gap-4 z-20">
+          <AeroSpinner size="lg" tone="dark" />
           <div className="flex flex-col items-center gap-1.5">
-            <span className="text-sm font-semibold text-slate-100 font-mono">
+            <span className="text-sm font-semibold text-slate-100 font-mono tabular-nums">
               Loading {currentMeta ? currentMeta.name : '3D CAD Model'} · {loadProgress}%
             </span>
             <div className="w-48 h-1.5 rounded-full bg-[#151A1E] overflow-hidden border border-slate-700">
               <div
-                className="h-full bg-[#1769AA] transition-all duration-200"
+                className="h-full bg-[#38BDF8] transition-all duration-200"
                 style={{ width: `${Math.max(8, loadProgress)}%` }}
               />
             </div>
@@ -2431,16 +2432,7 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
         </div>
       )}
 
-      {isEffectBusy && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#151A1E]/95 border border-[#38BDF8]/50 shadow-lg text-xs font-mono text-sky-200 whitespace-nowrap"
-        >
-          <span className="w-3.5 h-3.5 rounded-full border-2 border-slate-600 border-t-[#38BDF8] animate-spin shrink-0" />
-          <span>{processingLabel}</span>
-        </div>
-      )}
+      {isEffectBusy && <AeroProcessingHud label={processingLabel} />}
 
       {loadError && !modelLoading && (
         <div className="absolute top-14 left-1/2 -translate-x-1/2 px-3 py-1 rounded-lg bg-[#151A1E] border border-amber-500/40 text-amber-300 text-[11px] font-mono z-10 pointer-events-none">
@@ -2599,7 +2591,7 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
                 }`}
               >
                 {s.id === 'cfdHeatmap' && isHeatmapUpdating && (
-                  <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-white/40 border-t-white animate-spin shrink-0" />
+                  <AeroSpinner size="xs" tone={activeShading === 'cfdHeatmap' ? 'inherit' : 'dark'} />
                 )}
                 <span>{s.label}</span>
               </button>

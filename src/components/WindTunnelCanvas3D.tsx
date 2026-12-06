@@ -11,6 +11,7 @@ import {
 } from '../shared/cfdContracts';
 import { fetchFlowField3D, fetchProceduralMesh } from '../services/cfd3dClient';
 import { windTunnelAudio } from '../utils/audio';
+import { AeroProcessingHud } from './AeroSpinner';
 import {
   ArrowsClockwise,
   Warning,
@@ -1344,16 +1345,7 @@ export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
         className="w-full h-full block touch-none cursor-grab active:cursor-grabbing"
       />
 
-      {isEffectBusy && (
-        <div
-          role="status"
-          aria-live="polite"
-          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#151A1E]/95 border border-[#38BDF8]/50 shadow-lg text-xs font-mono text-sky-200 whitespace-nowrap"
-        >
-          <span className="w-3.5 h-3.5 rounded-full border-2 border-slate-600 border-t-[#38BDF8] animate-spin shrink-0" />
-          <span>{processingLabel}</span>
-        </div>
-      )}
+      {isEffectBusy && <AeroProcessingHud label={processingLabel} />}
 
       {/* Top Left: 3D Aircraft Model Telemetry Overlay */}
       <div className="absolute top-2.5 left-2.5 right-36 sm:right-auto flex flex-col items-start gap-1.5 pointer-events-none">

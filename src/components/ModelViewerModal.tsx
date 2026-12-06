@@ -20,6 +20,7 @@ import {
 } from '../utils/aircraftGlbModels';
 import { createSafeWebGLRenderer } from '../utils/webglSupport';
 import { PrecisionSlider } from './PrecisionSlider';
+import { AeroProcessingHud, AeroSpinner } from './AeroSpinner';
 import {
   X,
   ArrowsClockwise,
@@ -870,15 +871,15 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
 
             {/* Loading Indicator */}
             {isLoading && !webglUnavailable && (
-              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0D1114]/90 gap-4 z-10">
-                <div className="w-12 h-12 rounded-full border-2 border-slate-700 border-t-[#38bdf8] animate-spin" />
+              <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0D1114]/92 gap-4 z-10">
+                <AeroSpinner size="lg" tone="dark" />
                 <div className="flex flex-col items-center gap-1.5">
-                  <span className="text-sm font-semibold text-slate-100 font-mono">
+                  <span className="text-sm font-semibold text-slate-100 font-mono tabular-nums">
                     Loading {currentMeta ? currentMeta.name : '3D CAD Model'} · {loadingProgress}%
                   </span>
                   <div className="w-48 h-1.5 rounded-full bg-[#151A1E] overflow-hidden border border-slate-700">
                     <div 
-                      className="h-full bg-[#1769AA] transition-all duration-200"
+                      className="h-full bg-[#38BDF8] transition-all duration-200"
                       style={{ width: `${Math.max(5, loadingProgress)}%` }}
                     />
                   </div>
@@ -890,14 +891,7 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
             )}
 
             {isHeatmapUpdating && !isLoading && !webglUnavailable && (
-              <div
-                role="status"
-                aria-live="polite"
-                className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#151A1E]/95 border border-[#38BDF8]/50 shadow-lg text-xs font-mono text-sky-200 whitespace-nowrap"
-              >
-                <span className="w-3.5 h-3.5 rounded-full border-2 border-slate-600 border-t-[#38BDF8] animate-spin shrink-0" />
-                <span>Computing Cp Heatmap…</span>
-              </div>
+              <AeroProcessingHud label="Computing Cp Heatmap…" />
             )}
 
             {loadError && (
@@ -969,7 +963,7 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
                     <span className="text-xs font-bold flex items-center gap-1.5">
                       <span>{s.label}</span>
                       {s.id === 'cfdHeatmap' && isHeatmapUpdating && (
-                        <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-[#1769AA]/30 border-t-[#1769AA] animate-spin shrink-0" />
+                        <AeroSpinner size="xs" tone="light" />
                       )}
                     </span>
                     <span className="text-[10px] text-[#5C6670]">{s.desc}</span>
