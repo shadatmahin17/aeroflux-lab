@@ -17,6 +17,7 @@ import {
   type Solve3DResponse,
   type SurfaceHeatmapMeta,
   unpackFlowField3DBinary,
+  unpackHeatmapColorsAnyBinary,
   unpackHeatmapColorsBinary,
 } from '../shared/cfdContracts';
 
@@ -147,6 +148,52 @@ export async function computeSurfaceHeatmapRemote(
   }
   const ab = await res.arrayBuffer();
   return unpackHeatmapColorsBinary(ab);
+}
+
+const uploadedHeatmapMeshKeys = new Set<string>();
+
+export async function computeSurfaceHeatmapRemoteFast(
+  meta: SurfaceHeatmapMeta,
+  positions: Float32Array,
+  normals: Float32Array,
+  signal?: AbortSignal
+): Promise<{ format: 'f32' | 'u8'; data: Float32Array | Uint8Array }> {
+  const meshKey = meta.meshKey;
+  const canSkipGeo = Boolean(meshKey && uploadedHeatmapMeshKeys.has(meshKey));
+  const emptyF32 = new Float32Array(0);
+  const fastMeta: SurfaceHeatmapMeta = {
+    ...meta,
+    colorFormat: 'u8',
+  };
+
+  const sendRequest = async (withGeometry: boolean) => {
+    const payload = packHeatmapRequestBinary(
+      fastMeta,
+      withGeometry ? positions : emptyF32,
+      withGeometry ? normals : emptyF32
+    );
+    return fetch(`${API_BASE}/surface-heatmap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: payload,
+      signal,
+    });
+  };
+
+  let res = await sendRequest(!canSkipGeo);
+  if (res.status === 412 && canSkipGeo) {
+    // Server restarted or evicted LRU geometry cache: transparently upload once
+    if (meshKey) uploadedHeatmapMeshKeys.delete(meshKey);
+    res = await sendRequest(true);
+  }
+  if (!res.ok) {
+    throw await parseErrorResponse(res);
+  }
+  if (meshKey) {
+    uploadedHeatmapMeshKeys.add(meshKey);
+  }
+  const ab = await res.arrayBuffer();
+  return unpackHeatmapColorsAnyBinary(ab);
 }
 
 export async function fetchFlowField3D(

@@ -102,8 +102,8 @@ export function addBiotSavartSegment(
   const r2y = py - by;
   const r2z = pz - bz;
 
-  const r1 = Math.hypot(r1x, r1y, r1z);
-  const r2 = Math.hypot(r2x, r2y, r2z);
+  const r1 = Math.sqrt(r1x * r1x + r1y * r1y + r1z * r1z);
+  const r2 = Math.sqrt(r2x * r2x + r2y * r2y + r2z * r2z);
   if (r1 < 1e-4 || r2 < 1e-4) return 0;
 
   const dlx = bx - ax;
@@ -118,7 +118,7 @@ export function addBiotSavartSegment(
   const crossSq = cx * cx + cy * cy + cz * cz;
   if (crossSq < 1e-14) return 0;
 
-  const safeCore = Math.max(0, coreRadius);
+  const safeCore = coreRadius > 0 ? coreRadius : 0;
   const hSq = crossSq / dlSq;
   const scullyDamping = safeCore > 0 ? hSq / (hSq + safeCore * safeCore) : 1;
 
@@ -134,7 +134,116 @@ export function addBiotSavartSegment(
   out.v += dv;
   out.w += dw;
 
-  return Math.hypot(du, dv, dw);
+  return Math.sqrt(du * du + dv * dv + dw * dw);
+}
+
+function addPreparedBiotSavartSegment(
+  px: number,
+  py: number,
+  pz: number,
+  seg: PreparedVortexSegment,
+  coreSq: number,
+  out: { u: number; v: number; w: number }
+): number {
+  const r1x = px - seg.ax;
+  const r1y = py - seg.ay;
+  const r1z = pz - seg.az;
+
+  const r2x = px - seg.bx;
+  const r2y = py - seg.by;
+  const r2z = pz - seg.bz;
+
+  const r1 = Math.sqrt(r1x * r1x + r1y * r1y + r1z * r1z);
+  const r2 = Math.sqrt(r2x * r2x + r2y * r2y + r2z * r2z);
+  if (r1 < 1e-4 || r2 < 1e-4) return 0;
+
+  const cx = r1y * r2z - r1z * r2y;
+  const cy = r1z * r2x - r1x * r2z;
+  const cz = r1x * r2y - r1y * r2x;
+  const crossSq = cx * cx + cy * cy + cz * cz;
+  if (crossSq < 1e-14) return 0;
+
+  const hSq = crossSq * seg.invDlSq;
+  const scullyDamping = coreSq > 0 ? hSq / (hSq + coreSq) : 1;
+
+  const dot1 = (seg.dlx * r1x + seg.dly * r1y + seg.dlz * r1z) / r1;
+  const dot2 = (seg.dlx * r2x + seg.dly * r2y + seg.dlz * r2z) / r2;
+  const factor = seg.gammaOver4Pi * ((dot1 - dot2) / crossSq) * scullyDamping;
+
+  const du = cx * factor;
+  const dv = cy * factor;
+  const dw = cz * factor;
+
+  out.u += du;
+  out.v += dv;
+  out.w += dw;
+
+  return Math.sqrt(du * du + dv * dv + dw * dw);
+}
+
+interface PreparedVortexSegment {
+  ax: number;
+  ay: number;
+  az: number;
+  bx: number;
+  by: number;
+  bz: number;
+  dlx: number;
+  dly: number;
+  dlz: number;
+  invDlSq: number;
+  gammaOver4Pi: number;
+  fixedCoreSq: number;
+  teMidX: number;
+  baseCoreSq: number;
+  diffCoef: number;
+}
+
+export interface PreparedFluidField3D {
+  params: Fluid3DParams;
+  modelType: AircraftModelType;
+  visualViscosity: number;
+  vInf: number;
+  aoaRad: number;
+  sinA: number;
+  cosA: number;
+  mach: number;
+  airspeedKts: number;
+  isStalled: boolean;
+  timeSec: number;
+  halfSpan: number;
+  rootChord: number;
+  defaultLeX: number;
+  defaultTeX: number;
+  surfaceField: AircraftSurfaceField | null;
+  bvhCollider: MeshBvhCollider | null;
+  calibration: AeroCalibration | null;
+  fixedSegments: PreparedVortexSegment[];
+  wakeSegments: PreparedVortexSegment[];
+  maxBs: number;
+  hasBodyDisplacement: boolean;
+  bodyLen: number;
+  noseX: number;
+  tailX: number;
+  bodyYMid: number;
+  qStrength: number;
+  epsSq: number;
+  doubletK: number;
+  lateralLimitSq: number;
+  bodyMinX: number;
+  bodyMaxX: number;
+  isBluffWake: boolean;
+  wakeOnsetFactor: number;
+  hasSupersonicMach: boolean;
+  wNoseX: number;
+  wNoseY: number;
+  tanMu: number;
+  blScale: number;
+  clearanceFloor: number;
+  blThickness: number;
+  bHalo: number;
+  bodyMidY: number;
+  frame: DynamicEmitterFrame;
 }
 
 export function evaluateBiotSavartSegment(params: {
@@ -719,8 +828,9 @@ export class FluidDynamics3D {
       return false;
     }
 
-    if (params.surfaceField && params.surfaceField.sample(bx, by, bz, _surfSample)) {
-      return _surfSample.dist < clearance;
+    if (params.surfaceField) {
+      const d = params.surfaceField.sampleDist(bx, by, bz);
+      return d !== null && d < clearance;
     }
     return false;
   }
@@ -789,10 +899,7 @@ export class FluidDynamics3D {
     };
   }
 
-  public static getVelocity(
-    p: Vertex3D,
-    params: Fluid3DParams
-  ): Velocity3DResult {
+  public static prepareField(params: Fluid3DParams): PreparedFluidField3D {
     const {
       modelType,
       aoaDeg,
@@ -803,6 +910,7 @@ export class FluidDynamics3D {
       cl,
       timeSec = 0,
       surfaceField = null,
+      bvhCollider = null,
       calibration = null,
     } = params;
 
@@ -815,6 +923,406 @@ export class FluidDynamics3D {
     const aoaRad = (aoaDeg * Math.PI) / 180;
     const sinA = Math.sin(aoaRad);
     const cosA = Math.cos(aoaRad);
+
+    let halfSpan = 6.8;
+    let rootChord = 7.5;
+    let sweepDeg = 35;
+    let defaultLeX = -2.2;
+    let defaultTeX = 4.6;
+
+    if (modelType === 'f22') {
+      halfSpan = surfaceField ? surfaceField.halfSpan : 5.4;
+      rootChord = surfaceField ? surfaceField.meanChord : 7.8;
+      sweepDeg = 42;
+      defaultLeX = -2.0;
+      defaultTeX = 4.8;
+    } else if (modelType === 'airliner') {
+      halfSpan = surfaceField ? surfaceField.halfSpan : 7.2;
+      rootChord = surfaceField ? surfaceField.meanChord : 6.8;
+      sweepDeg = 32;
+      defaultLeX = -1.6;
+      defaultTeX = 4.2;
+    } else if (modelType === 'concorde') {
+      halfSpan = surfaceField ? surfaceField.halfSpan : 4.2;
+      rootChord = surfaceField ? surfaceField.meanChord : 10.5;
+      sweepDeg = 64;
+      defaultLeX = -5.5;
+      defaultTeX = 5.5;
+    } else if (modelType === 'custom_glb') {
+      halfSpan = surfaceField ? surfaceField.halfSpan : 5.5;
+      rootChord = surfaceField ? surfaceField.meanChord : 6.2;
+      const customClass = calibration?.modelClass;
+      sweepDeg =
+        customClass === 'delta_fighter'
+          ? 45
+          : customClass === 'airliner'
+            ? 30
+            : customClass === 'glider'
+              ? 5
+              : customClass === 'uav'
+                ? 12
+                : 16;
+      defaultLeX = surfaceField ? surfaceField.minX : -3.1;
+      defaultTeX = surfaceField ? surfaceField.maxX : 3.1;
+    } else if (modelType === 'cylinder') {
+      halfSpan = CYLINDER_HALF_HEIGHT;
+      rootChord = CYLINDER_RADIUS * 2;
+      sweepDeg = 0;
+      defaultLeX = -CYLINDER_RADIUS;
+      defaultTeX = CYLINDER_RADIUS;
+    } else {
+      halfSpan = surfaceField ? surfaceField.halfSpan : 5.5;
+      rootChord = surfaceField ? surfaceField.meanChord : 6.2;
+      sweepDeg = 0;
+      defaultLeX = -3.1;
+      defaultTeX = 3.1;
+    }
+
+    const fixedSegments: PreparedVortexSegment[] = [];
+    const wakeSegments: PreparedVortexSegment[] = [];
+    const inv4Pi = 1 / (4 * Math.PI);
+
+    const pushSeg = (
+      target: PreparedVortexSegment[],
+      ax: number,
+      ay: number,
+      az: number,
+      bx: number,
+      by: number,
+      bz: number,
+      gamma: number,
+      fixedCoreSq: number,
+      teMidX = 0,
+      baseCoreSq = 0,
+      diffCoef = 0
+    ) => {
+      const dlx = bx - ax;
+      const dly = by - ay;
+      const dlz = bz - az;
+      const dlSq = dlx * dlx + dly * dly + dlz * dlz;
+      if (dlSq < 1e-6) return;
+      target.push({
+        ax,
+        ay,
+        az,
+        bx,
+        by,
+        bz,
+        dlx,
+        dly,
+        dlz,
+        invDlSq: 1 / dlSq,
+        gammaOver4Pi: gamma * inv4Pi,
+        fixedCoreSq,
+        teMidX,
+        baseCoreSq,
+        diffCoef,
+      });
+    };
+
+    const isNonLiftingCustom =
+      modelType === 'custom_glb' &&
+      (calibration?.modelClass === 'bluff_body' ||
+        calibration?.modelClass === 'car' ||
+        calibration?.modelClass === 'rocket' ||
+        (calibration?.stallAngleDeg ?? 16) <= 0);
+
+    const effectiveCl = isNonLiftingCustom ? 0 : cl;
+    const gamma0 = isNonLiftingCustom ? 0 : (2 / Math.PI) * vInf * rootChord * effectiveCl;
+    const coreScale = Math.max(0.35, Math.min(1.25, rootChord / 5.5));
+    const baseCore = (0.38 + visualViscosity * 1.15) * coreScale;
+    const aspectRatioVis = Math.max(2.0, (2 * halfSpan) / Math.max(0.5, rootChord));
+    const downwashSlope = Math.max(
+      -0.38,
+      Math.min(0.38, (2 * effectiveCl) / (Math.PI * 0.85 * aspectRatioVis))
+    );
+
+    if (modelType !== 'cylinder') {
+      if (!isNonLiftingCustom && Math.abs(gamma0) > 1e-4) {
+        const panels = SOLVER_METADATA_3D.vortexPanelCount;
+        const panelWidth = (2 * halfSpan) / panels;
+        const tanSweep = Math.tan((sweepDeg * Math.PI) / 180);
+        const boundCore = Math.max(0, baseCore * 1.2);
+        const boundCoreSq = boundCore * boundCore;
+        const baseWakeCoreSq = baseCore * baseCore * 0.64;
+        const wakeDiffCoef = 0.16 * (0.04 + visualViscosity);
+        const wakeLen = 24.0;
+        const wakeDrop = downwashSlope * wakeLen;
+
+        for (let i = 0; i < panels; i++) {
+          const z1 = -halfSpan + i * panelWidth;
+          const z2 = z1 + panelWidth;
+          const zMid = 0.5 * (z1 + z2);
+          const zNorm = Math.min(0.96, Math.abs(zMid) / halfSpan);
+          const panelGamma = gamma0 * Math.sqrt(Math.max(0.08, 1 - zNorm * zNorm));
+
+          let qcX1: number, teX1: number, y1: number;
+          let qcX2: number, teX2: number, y2: number;
+
+          if (surfaceField && surfaceField.getSpanSection(z1 * 0.92, _spanInfo)) {
+            qcX1 = _spanInfo.quarterChordX;
+            teX1 = _spanInfo.teX;
+            y1 = _spanInfo.yMid;
+          } else {
+            const sw1 = tanSweep * Math.abs(z1) * 0.52;
+            qcX1 = defaultLeX + 0.25 * rootChord + sw1;
+            teX1 = defaultTeX + sw1 * 0.35;
+            y1 = 0;
+          }
+
+          if (surfaceField && surfaceField.getSpanSection(z2 * 0.92, _spanInfo)) {
+            qcX2 = _spanInfo.quarterChordX;
+            teX2 = _spanInfo.teX;
+            y2 = _spanInfo.yMid;
+          } else {
+            const sw2 = tanSweep * Math.abs(z2) * 0.52;
+            qcX2 = defaultLeX + 0.25 * rootChord + sw2;
+            teX2 = defaultTeX + sw2 * 0.35;
+            y2 = 0;
+          }
+
+          const wAx = qcX1 * cosA + y1 * sinA;
+          const wAy = -qcX1 * sinA + y1 * cosA;
+          const wBx = qcX2 * cosA + y2 * sinA;
+          const wBy = -qcX2 * sinA + y2 * cosA;
+
+          pushSeg(fixedSegments, wAx, wAy, z1, wBx, wBy, z2, -panelGamma, boundCoreSq);
+
+          const dGammaFactor = 0.35 + 0.65 * zNorm;
+          const wTe1x = teX1 * cosA + y1 * sinA;
+          const wTe1y = -teX1 * sinA + y1 * cosA;
+          const wTe2x = teX2 * cosA + y2 * sinA;
+          const wTe2y = -teX2 * sinA + y2 * cosA;
+          const teMidX = 0.5 * (wTe1x + wTe2x);
+
+          pushSeg(
+            wakeSegments,
+            wAx,
+            wAy,
+            z1,
+            wTe1x + wakeLen,
+            wTe1y - wakeDrop,
+            z1 * 0.95,
+            panelGamma * dGammaFactor * 0.55,
+            0,
+            teMidX,
+            baseWakeCoreSq,
+            wakeDiffCoef
+          );
+
+          pushSeg(
+            wakeSegments,
+            wBx,
+            wBy,
+            z2,
+            wTe2x + wakeLen,
+            wTe2y - wakeDrop,
+            z2 * 0.95,
+            -panelGamma * dGammaFactor * 0.55,
+            0,
+            teMidX,
+            baseWakeCoreSq,
+            wakeDiffCoef
+          );
+        }
+      }
+
+      const tipVortexMultiplier = isNonLiftingCustom
+        ? 0
+        : calibration
+          ? 0.25 + calibration.wingtipVortexStrength * 1.5
+          : 1.0;
+      if (!isNonLiftingCustom && Math.abs(effectiveCl) > 0.05 && tipVortexMultiplier > 0.08) {
+        const hasTipSec = surfaceField && surfaceField.getSpanSection(halfSpan * 0.9, _spanInfo);
+        const tipStartX = hasTipSec ? _spanInfo.teX * 0.85 : defaultTeX * 0.85;
+        const tipYMid = hasTipSec ? _spanInfo.yMid : 0;
+        const wTipX = tipStartX * cosA + tipYMid * sinA;
+        const wTipY = -tipStartX * sinA + tipYMid * cosA;
+        const tipR0 = (0.26 + visualViscosity * 0.75) * Math.max(0.45, coreScale);
+        const tipGamma = gamma0 * 1.2 * tipVortexMultiplier;
+        const tipWakeLen = 26.0;
+        const tipWakeDrop = downwashSlope * tipWakeLen;
+        const tipDiffCoef = 0.18 * (0.03 + visualViscosity);
+
+        for (const sign of [-1, 1]) {
+          const tipZ = sign * halfSpan * 0.97;
+          const endZ = sign * halfSpan * 0.9;
+          pushSeg(
+            wakeSegments,
+            wTipX,
+            wTipY,
+            tipZ,
+            wTipX + tipWakeLen,
+            wTipY - tipWakeDrop,
+            endZ,
+            -sign * tipGamma,
+            0,
+            wTipX,
+            tipR0 * tipR0,
+            tipDiffCoef
+          );
+        }
+      }
+
+      const isDeltaClass =
+        modelType === 'concorde' ||
+        modelType === 'f22' ||
+        calibration?.modelClass === 'delta_fighter';
+      if (isDeltaClass && aoaDeg > 2.0) {
+        const levGamma =
+          (aoaDeg / 18) *
+          vInf *
+          (modelType === 'concorde' ? 2.6 : calibration?.modelClass === 'delta_fighter' ? 2.2 : 1.7);
+        const levCore = Math.max(0, 0.28 + visualViscosity * 0.65);
+        const levCoreSq = levCore * levCore;
+        const apexX =
+          modelType === 'concorde'
+            ? -6.5
+            : surfaceField
+              ? surfaceField.minX * 0.85
+              : -5.0;
+        const apexZ = modelType === 'concorde' ? 0.35 : Math.min(0.85, halfSpan * 0.15);
+        const rearX = surfaceField ? surfaceField.maxX * 0.82 : defaultTeX;
+        const rearZ = halfSpan * 0.84;
+
+        for (const sign of [-1, 1]) {
+          const ax = apexX * cosA;
+          const ay = -apexX * sinA + 0.22;
+          const bxEnd = rearX * cosA;
+          const byEnd = -rearX * sinA + 0.45 * sinA + 0.22;
+          pushSeg(
+            fixedSegments,
+            ax,
+            ay,
+            sign * apexZ,
+            bxEnd,
+            byEnd,
+            sign * rearZ,
+            -sign * levGamma,
+            levCoreSq
+          );
+        }
+      }
+    }
+
+    const isPureAirfoil =
+      modelType === 'naca0012' ||
+      modelType === 'naca2412' ||
+      modelType === 'validation_wing' ||
+      modelType === 'custom_airfoil' ||
+      (modelType === 'custom_glb' &&
+        surfaceField !== null &&
+        surfaceField.height / Math.max(0.5, 2 * surfaceField.halfLength) <= 0.08);
+    const hasBodyDisplacement = Boolean(!isPureAirfoil && surfaceField);
+    const bodyLen = surfaceField ? Math.max(1.5, 2 * surfaceField.halfLength) : 1.5;
+    const fineness = surfaceField ? Math.min(0.45, surfaceField.height / bodyLen) : 0.1;
+    const noseX = surfaceField ? surfaceField.minX + 0.12 * bodyLen : -1.0;
+    const tailX = surfaceField ? surfaceField.maxX - 0.16 * bodyLen : 1.0;
+    const bodyYMid = surfaceField ? 0.5 * (surfaceField.minY + surfaceField.maxY) : 0;
+    const qStrength = 0.55 * vInf * fineness * bodyLen * 0.25;
+    const epsSq = surfaceField ? Math.max(0.18, 0.22 * surfaceField.height * surfaceField.height) : 0.18;
+    const rBody = surfaceField ? Math.max(0.28, 0.38 * surfaceField.height) : 0.28;
+    const doubletK = 0.35 * vInf * rBody * rBody;
+    const lateralLimitSq = surfaceField ? (surfaceField.height * 2.5) ** 2 + 1.0 : 1.0;
+
+    const isBluffWake = Boolean(
+      calibration &&
+        ((calibration.modelClass === 'bluff_body' && calibration.wakeTurbulenceOnset >= 0.25) ||
+          (calibration.modelClass === 'car' && calibration.wakeTurbulenceOnset >= 0.35))
+    );
+    const wakeOnsetFactor = calibration ? 0.55 + calibration.wakeTurbulenceOnset * 0.9 : 1.0;
+
+    const hasSupersonicMach = mach >= 1.0;
+    const surfNoseX = surfaceField ? surfaceField.minX : -6.5;
+    const wNoseX = surfNoseX * cosA;
+    const wNoseY = -surfNoseX * sinA;
+    const tanMu = hasSupersonicMach ? Math.tan(Math.asin(1 / Math.max(1.001, mach))) : 0;
+
+    const dMin = surfaceField ? surfaceField.dMin : 0.16;
+    const blScale = surfaceField
+      ? Math.max(0.48, Math.min(1.15, (0.38 * rootChord + 0.75 * surfaceField.height) / 3.2))
+      : 1.0;
+    const clearanceFloor = Math.max(0.06, dMin * 0.35);
+    const blThickness = (0.1 + visualViscosity * 0.42) * blScale;
+    const bHalo = Math.max(dMin + 0.14 * blScale, clearanceFloor + blThickness + 0.12 * blScale);
+
+    const frame = FluidDynamics3D.getDynamicEmitterFrame(
+      surfaceField,
+      1.0,
+      params.streamlineResolution ?? 1.0
+    );
+
+    return {
+      params,
+      modelType,
+      visualViscosity,
+      vInf,
+      aoaRad,
+      sinA,
+      cosA,
+      mach,
+      airspeedKts: airspeed_kts,
+      isStalled,
+      timeSec,
+      halfSpan,
+      rootChord,
+      defaultLeX,
+      defaultTeX,
+      surfaceField,
+      bvhCollider,
+      calibration,
+      fixedSegments,
+      wakeSegments,
+      maxBs: vInf * 0.35,
+      hasBodyDisplacement,
+      bodyLen,
+      noseX,
+      tailX,
+      bodyYMid,
+      qStrength,
+      epsSq,
+      doubletK,
+      lateralLimitSq,
+      bodyMinX: surfaceField ? surfaceField.minX : -3.1,
+      bodyMaxX: surfaceField ? surfaceField.maxX : 3.1,
+      isBluffWake,
+      wakeOnsetFactor,
+      hasSupersonicMach,
+      wNoseX,
+      wNoseY,
+      tanMu,
+      blScale,
+      clearanceFloor,
+      blThickness,
+      bHalo,
+      bodyMidY: bodyYMid,
+      frame,
+    };
+  }
+
+  public static getVelocityPrepared(
+    p: Vertex3D,
+    f: PreparedFluidField3D,
+    out?: Velocity3DResult
+  ): Velocity3DResult {
+    const {
+      modelType,
+      visualViscosity,
+      vInf,
+      aoaRad,
+      sinA,
+      cosA,
+      mach,
+      airspeedKts,
+      isStalled,
+      timeSec,
+      halfSpan,
+      rootChord,
+      defaultLeX,
+      defaultTeX,
+      surfaceField,
+      calibration,
+    } = f;
 
     const bx = p.x * cosA - p.y * sinA;
     const by = p.x * sinA + p.y * cosA;
@@ -861,11 +1369,12 @@ export class FluidDynamics3D {
         }
 
         if (bx > R * 0.5 && Math.abs(by) <= halfH + 0.55) {
+          const viscParam = f.params.viscosity ?? 0.1;
           const strouhal = 0.21 * (vInf / (2 * R));
           const wakeSpeed = vInf * 0.78;
           const spacing = wakeSpeed / Math.max(0.25, strouhal);
-          const gammaKarman = vInf * R * (1.65 + viscosity * 1.1);
-          const coreR = 0.42 + viscosity * 0.75 + Math.max(0, bx - R) * 0.03;
+          const gammaKarman = vInf * R * (1.65 + viscParam * 1.1);
+          const coreR = 0.42 + viscParam * 0.75 + Math.max(0, bx - R) * 0.03;
 
           _bsOut.u = 0;
           _bsOut.v = 0;
@@ -918,7 +1427,7 @@ export class FluidDynamics3D {
               ub += nx * push;
               wb += nz * push;
             }
-            if (nx < -0.75 && Math.hypot(ub, wb) < 0.22 * vInf) {
+            if (nx < -0.75 && Math.sqrt(ub * ub + wb * wb) < 0.22 * vInf) {
               wb += (bz >= 0 ? 1 : -1) * 0.35 * vInf;
             }
           }
@@ -933,235 +1442,27 @@ export class FluidDynamics3D {
         w = ww * heightBlend;
       }
     } else {
-      let halfSpan = 6.8;
-      let rootChord = 7.5;
-      let sweepDeg = 35;
-      let defaultLeX = -2.2;
-      let defaultTeX = 4.6;
-
-      if (modelType === 'f22') {
-        halfSpan = surfaceField ? surfaceField.halfSpan : 5.4;
-        rootChord = surfaceField ? surfaceField.meanChord : 7.8;
-        sweepDeg = 42;
-        defaultLeX = -2.0;
-        defaultTeX = 4.8;
-      } else if (modelType === 'airliner') {
-        halfSpan = surfaceField ? surfaceField.halfSpan : 7.2;
-        rootChord = surfaceField ? surfaceField.meanChord : 6.8;
-        sweepDeg = 32;
-        defaultLeX = -1.6;
-        defaultTeX = 4.2;
-      } else if (modelType === 'concorde') {
-        halfSpan = surfaceField ? surfaceField.halfSpan : 4.2;
-        rootChord = surfaceField ? surfaceField.meanChord : 10.5;
-        sweepDeg = 64;
-        defaultLeX = -5.5;
-        defaultTeX = 5.5;
-      } else if (modelType === 'custom_glb') {
-        halfSpan = surfaceField ? surfaceField.halfSpan : 5.5;
-        rootChord = surfaceField ? surfaceField.meanChord : 6.2;
-        const customClass = calibration?.modelClass;
-        sweepDeg =
-          customClass === 'delta_fighter'
-            ? 45
-            : customClass === 'airliner'
-              ? 30
-              : customClass === 'glider'
-                ? 5
-                : customClass === 'uav'
-                  ? 12
-                  : 16;
-        defaultLeX = surfaceField ? surfaceField.minX : -3.1;
-        defaultTeX = surfaceField ? surfaceField.maxX : 3.1;
-      } else {
-        halfSpan = surfaceField ? surfaceField.halfSpan : 5.5;
-        rootChord = surfaceField ? surfaceField.meanChord : 6.2;
-        sweepDeg = 0;
-        defaultLeX = -3.1;
-        defaultTeX = 3.1;
-      }
-
-      const isNonLiftingCustom =
-        modelType === 'custom_glb' &&
-        (calibration?.modelClass === 'bluff_body' ||
-          calibration?.modelClass === 'car' ||
-          calibration?.modelClass === 'rocket' ||
-          (calibration?.stallAngleDeg ?? 16) <= 0);
-
-      const effectiveCl = isNonLiftingCustom ? 0 : cl;
-      const gamma0 = isNonLiftingCustom
-        ? 0
-        : (2 / Math.PI) * vInf * rootChord * effectiveCl;
-
-      const coreScale = Math.max(0.35, Math.min(1.25, rootChord / 5.5));
-      const baseCore = (0.38 + visualViscosity * 1.15) * coreScale;
-
-      const aspectRatioVis = Math.max(2.0, (2 * halfSpan) / Math.max(0.5, rootChord));
-      const downwashSlope = Math.max(
-        -0.38,
-        Math.min(0.38, (2 * effectiveCl) / (Math.PI * 0.85 * aspectRatioVis))
-      );
-
       _bsOut.u = 0;
       _bsOut.v = 0;
       _bsOut.w = 0;
 
-      if (!isNonLiftingCustom && Math.abs(gamma0) > 1e-4) {
-        const panels = SOLVER_METADATA_3D.vortexPanelCount;
-        const panelWidth = (2 * halfSpan) / panels;
-
-        for (let i = 0; i < panels; i++) {
-          const z1 = -halfSpan + i * panelWidth;
-          const z2 = z1 + panelWidth;
-          const zMid = 0.5 * (z1 + z2);
-
-          const zNorm = Math.min(0.96, Math.abs(zMid) / halfSpan);
-          const panelGamma = gamma0 * Math.sqrt(Math.max(0.08, 1 - zNorm * zNorm));
-
-          let qcX1: number, teX1: number, y1: number;
-          let qcX2: number, teX2: number, y2: number;
-
-          if (surfaceField && surfaceField.getSpanSection(z1 * 0.92, _spanInfo)) {
-            qcX1 = _spanInfo.quarterChordX;
-            teX1 = _spanInfo.teX;
-            y1 = _spanInfo.yMid;
-          } else {
-            const sw1 = Math.tan((sweepDeg * Math.PI) / 180) * Math.abs(z1) * 0.52;
-            qcX1 = defaultLeX + 0.25 * rootChord + sw1;
-            teX1 = defaultTeX + sw1 * 0.35;
-            y1 = 0;
-          }
-
-          if (surfaceField && surfaceField.getSpanSection(z2 * 0.92, _spanInfo)) {
-            qcX2 = _spanInfo.quarterChordX;
-            teX2 = _spanInfo.teX;
-            y2 = _spanInfo.yMid;
-          } else {
-            const sw2 = Math.tan((sweepDeg * Math.PI) / 180) * Math.abs(z2) * 0.52;
-            qcX2 = defaultLeX + 0.25 * rootChord + sw2;
-            teX2 = defaultTeX + sw2 * 0.35;
-            y2 = 0;
-          }
-
-          const wAx = qcX1 * cosA + y1 * sinA;
-          const wAy = -qcX1 * sinA + y1 * cosA;
-          const wBx = qcX2 * cosA + y2 * sinA;
-          const wBy = -qcX2 * sinA + y2 * cosA;
-
-          vorticity += addBiotSavartSegment(
-            p.x, p.y, p.z,
-            wAx, wAy, z1,
-            wBx, wBy, z2,
-            -panelGamma,
-            baseCore * 1.2,
-            _bsOut
-          );
-
-          const dGammaFactor = 0.35 + 0.65 * zNorm;
-          const wTe1x = teX1 * cosA + y1 * sinA;
-          const wTe1y = -teX1 * sinA + y1 * cosA;
-          const wTe2x = teX2 * cosA + y2 * sinA;
-          const wTe2y = -teX2 * sinA + y2 * cosA;
-
-          const dxDown = Math.max(0, p.x - 0.5 * (wTe1x + wTe2x));
-          const wakeCore = Math.sqrt(
-            baseCore * baseCore * 0.64 + Math.max(0, 0.16 * (0.04 + visualViscosity) * dxDown)
-          );
-          const wakeLen = 24.0;
-          const wakeDrop = downwashSlope * wakeLen;
-
-          vorticity += addBiotSavartSegment(
-            p.x, p.y, p.z,
-            wAx, wAy, z1,
-            wTe1x + wakeLen, wTe1y - wakeDrop, z1 * 0.95,
-            panelGamma * dGammaFactor * 0.55,
-            wakeCore,
-            _bsOut
-          );
-
-          vorticity += addBiotSavartSegment(
-            p.x, p.y, p.z,
-            wBx, wBy, z2,
-            wTe2x + wakeLen, wTe2y - wakeDrop, z2 * 0.95,
-            -panelGamma * dGammaFactor * 0.55,
-            wakeCore,
-            _bsOut
-          );
-        }
+      const fixedSegs = f.fixedSegments;
+      for (let i = 0; i < fixedSegs.length; i++) {
+        const seg = fixedSegs[i];
+        vorticity += addPreparedBiotSavartSegment(p.x, p.y, p.z, seg, seg.fixedCoreSq, _bsOut);
       }
 
-      const tipVortexMultiplier = isNonLiftingCustom
-        ? 0
-        : calibration
-          ? 0.25 + calibration.wingtipVortexStrength * 1.5
-          : 1.0;
-      if (!isNonLiftingCustom && Math.abs(effectiveCl) > 0.05 && tipVortexMultiplier > 0.08) {
-        const hasTipSec = surfaceField && surfaceField.getSpanSection(halfSpan * 0.9, _spanInfo);
-        const tipStartX = hasTipSec ? _spanInfo.teX * 0.85 : defaultTeX * 0.85;
-        const tipYMid = hasTipSec ? _spanInfo.yMid : 0;
-        const wTipX = tipStartX * cosA + tipYMid * sinA;
-        const wTipY = -tipStartX * sinA + tipYMid * cosA;
-        const tipDx = Math.max(0, p.x - wTipX);
-        const tipR0 = (0.26 + visualViscosity * 0.75) * Math.max(0.45, coreScale);
-        const tipCore = Math.sqrt(tipR0 * tipR0 + Math.max(0, 0.18 * (0.03 + visualViscosity) * tipDx));
-        const tipGamma = gamma0 * 1.2 * tipVortexMultiplier;
-        const tipWakeLen = 26.0;
-        const tipWakeDrop = downwashSlope * tipWakeLen;
-
-        for (const sign of [-1, 1]) {
-          const tipZ = sign * halfSpan * 0.97;
-          const endZ = sign * halfSpan * 0.9;
-          vorticity += addBiotSavartSegment(
-            p.x, p.y, p.z,
-            wTipX, wTipY, tipZ,
-            wTipX + tipWakeLen, wTipY - tipWakeDrop, endZ,
-            -sign * tipGamma,
-            tipCore,
-            _bsOut
-          );
-        }
+      const wakeSegs = f.wakeSegments;
+      for (let i = 0; i < wakeSegs.length; i++) {
+        const seg = wakeSegs[i];
+        const dxDown = p.x > seg.teMidX ? p.x - seg.teMidX : 0;
+        const coreSq = seg.baseCoreSq + seg.diffCoef * dxDown;
+        vorticity += addPreparedBiotSavartSegment(p.x, p.y, p.z, seg, coreSq, _bsOut);
       }
 
-      const isDeltaClass =
-        modelType === 'concorde' ||
-        modelType === 'f22' ||
-        calibration?.modelClass === 'delta_fighter';
-      if (isDeltaClass && aoaDeg > 2.0) {
-        const levGamma =
-          (aoaDeg / 18) *
-          vInf *
-          (modelType === 'concorde' ? 2.6 : calibration?.modelClass === 'delta_fighter' ? 2.2 : 1.7);
-        const levCore = 0.28 + visualViscosity * 0.65;
-        const apexX =
-          modelType === 'concorde'
-            ? -6.5
-            : surfaceField
-              ? surfaceField.minX * 0.85
-              : -5.0;
-        const apexZ = modelType === 'concorde' ? 0.35 : Math.min(0.85, halfSpan * 0.15);
-        const rearX = surfaceField ? surfaceField.maxX * 0.82 : defaultTeX;
-        const rearZ = halfSpan * 0.84;
-
-        for (const sign of [-1, 1]) {
-          const ax = apexX * cosA;
-          const ay = -apexX * sinA + 0.22;
-          const bxEnd = rearX * cosA;
-          const byEnd = -rearX * sinA + 0.45 * Math.sin(aoaRad) + 0.22;
-          vorticity += addBiotSavartSegment(
-            p.x, p.y, p.z,
-            ax, ay, sign * apexZ,
-            bxEnd, byEnd, sign * rearZ,
-            -sign * levGamma,
-            levCore,
-            _bsOut
-          );
-        }
-      }
-
-      const bsMag = Math.hypot(_bsOut.u, _bsOut.v, _bsOut.w);
-      const maxBs = vInf * 0.35;
-      if (bsMag > maxBs) {
-        const s = maxBs / bsMag;
+      const bsMag = Math.sqrt(_bsOut.u * _bsOut.u + _bsOut.v * _bsOut.v + _bsOut.w * _bsOut.w);
+      if (bsMag > f.maxBs) {
+        const s = f.maxBs / bsMag;
         u += _bsOut.u * s;
         v += _bsOut.v * s;
         w += _bsOut.w * s;
@@ -1171,66 +1472,45 @@ export class FluidDynamics3D {
         w += _bsOut.w;
       }
 
-      const isPureAirfoil =
-        modelType === 'naca0012' ||
-        modelType === 'naca2412' ||
-        modelType === 'validation_wing' ||
-        modelType === 'custom_airfoil' ||
-        (modelType === 'custom_glb' &&
-          surfaceField !== null &&
-          surfaceField.height / Math.max(0.5, 2 * surfaceField.halfLength) <= 0.08);
-      if (!isPureAirfoil && surfaceField) {
-        const bodyLen = Math.max(1.5, 2 * surfaceField.halfLength);
-        const fineness = Math.min(0.45, surfaceField.height / bodyLen);
-        const noseX = surfaceField.minX + 0.12 * bodyLen;
-        const tailX = surfaceField.maxX - 0.16 * bodyLen;
-        const bodyYMid = 0.5 * (surfaceField.minY + surfaceField.maxY);
-        const qStrength = 0.55 * vInf * fineness * bodyLen * 0.25;
-        const epsSq = Math.max(0.18, 0.22 * surfaceField.height * surfaceField.height);
-
-        const dyB = by - bodyYMid;
+      if (f.hasBodyDisplacement) {
+        const dyB = by - f.bodyYMid;
         const rLateralSq = dyB * dyB + bz * bz;
-        const dNoseX = bx - noseX;
-        const dTailX = bx - tailX;
-        const rNose3 = Math.pow(dNoseX * dNoseX + rLateralSq + epsSq, 1.5);
-        const rTail3 = Math.pow(dTailX * dTailX + rLateralSq + epsSq, 1.5);
+        const dNoseX = bx - f.noseX;
+        const dTailX = bx - f.tailX;
+        const nArg = dNoseX * dNoseX + rLateralSq + f.epsSq;
+        const tArg = dTailX * dTailX + rLateralSq + f.epsSq;
+        const invRNose3 = 1 / (nArg * Math.sqrt(nArg));
+        const invRTail3 = 1 / (tArg * Math.sqrt(tArg));
 
-        const ubBody = qStrength * (dNoseX / rNose3 - dTailX / rTail3);
-        let vbBody = qStrength * dyB * (1 / rNose3 - 1 / rTail3);
-        let wbBody = qStrength * bz * (1 / rNose3 - 1 / rTail3);
+        const ubBody = f.qStrength * (dNoseX * invRNose3 - dTailX * invRTail3);
+        const diff3 = invRNose3 - invRTail3;
+        let vbBody = f.qStrength * dyB * diff3;
+        let wbBody = f.qStrength * bz * diff3;
 
         if (
-          bx >= surfaceField.minX - 0.8 &&
-          bx <= surfaceField.maxX + 0.6 &&
-          rLateralSq < (surfaceField.height * 2.5) ** 2 + 1.0
+          bx >= f.bodyMinX - 0.8 &&
+          bx <= f.bodyMaxX + 0.6 &&
+          rLateralSq < f.lateralLimitSq
         ) {
-          const rBody = Math.max(0.28, 0.38 * surfaceField.height);
-          const denomD = Math.pow(rLateralSq + epsSq * 0.85, 2);
-          const doubletK = 0.35 * vInf * rBody * rBody;
-          const xi = (bx - surfaceField.minX) / bodyLen;
+          const dBase = rLateralSq + f.epsSq * 0.85;
+          const denomD = Math.max(0.08, dBase * dBase);
+          const xi = (bx - f.bodyMinX) / f.bodyLen;
           const radialWindow = xi >= 0 && xi <= 1 ? Math.cos(Math.PI * xi) : 0;
-          vbBody += (radialWindow * doubletK * dyB) / Math.max(0.08, denomD);
-          wbBody += (radialWindow * doubletK * bz) / Math.max(0.08, denomD);
+          const dFactor = (radialWindow * f.doubletK) / denomD;
+          vbBody += dFactor * dyB;
+          wbBody += dFactor * bz;
         }
 
-        const wuB = ubBody * cosA + vbBody * sinA;
-        const wvB = -ubBody * sinA + vbBody * cosA;
-        u += wuB;
-        v += wvB;
+        u += ubBody * cosA + vbBody * sinA;
+        v += -ubBody * sinA + vbBody * cosA;
         w += wbBody;
       }
 
-      const isBluffWake =
-        calibration &&
-        ((calibration.modelClass === 'bluff_body' && calibration.wakeTurbulenceOnset >= 0.25) ||
-          (calibration.modelClass === 'car' && calibration.wakeTurbulenceOnset >= 0.35));
-      const wakeOnsetFactor = calibration ? 0.55 + calibration.wakeTurbulenceOnset * 0.9 : 1.0;
-
-      if ((isStalled || isBluffWake) && Math.abs(bz) <= halfSpan * 1.08) {
+      if ((isStalled || f.isBluffWake) && Math.abs(bz) <= halfSpan * 1.08) {
         const hasSpan = surfaceField && surfaceField.getSpanSection(bz, _spanInfo);
         const localChordStart = hasSpan ? _spanInfo.leX : defaultLeX;
         const localChord = hasSpan ? _spanInfo.chord : rootChord;
-        const stallStartX = isBluffWake
+        const stallStartX = f.isBluffWake
           ? surfaceField
             ? surfaceField.maxX * 0.2
             : 0.6
@@ -1241,17 +1521,15 @@ export class FluidDynamics3D {
         if (bx > stallStartX && by > wakeYMin && by < wakeYMax) {
           const wakeRefY = hasSpan
             ? _spanInfo.yMid
-            : surfaceField
-              ? 0.5 * (surfaceField.minY + surfaceField.maxY)
-              : 0;
-          const dxWake = Math.max(0, bx - stallStartX);
+            : f.bodyMidY;
+          const dxWake = bx - stallStartX;
           const sigmaY = 0.55 + 0.32 * Math.sqrt(dxWake) + visualViscosity * 0.8;
-          const yWakeCenter = wakeRefY + 0.35 * Math.sin(aoaRad) * Math.min(2.0, dxWake * 0.25);
+          const yWakeCenter = wakeRefY + 0.35 * sinA * Math.min(2.0, dxWake * 0.25);
           const dyWake = by - yWakeCenter;
           const wakeEnvelope =
             Math.exp(-(dyWake * dyWake) / (2 * sigmaY * sigmaY)) *
             (1 - Math.exp(-dxWake / 0.85)) *
-            wakeOnsetFactor;
+            f.wakeOnsetFactor;
 
           const shedSpacing = 2.6;
           const shedSpeed = vInf * 0.72;
@@ -1272,7 +1550,7 @@ export class FluidDynamics3D {
               p.x, p.y, p.z,
               edX, edY, bz - 1.6,
               edX, edY, bz + 1.6,
-              edSign * vInf * 1.15 * wakeOnsetFactor,
+              edSign * vInf * 1.15 * f.wakeOnsetFactor,
               edCore,
               _bsOut
             );
@@ -1285,19 +1563,16 @@ export class FluidDynamics3D {
         }
       }
 
-      if (mach >= 1.0) {
-        const noseX = surfaceField ? surfaceField.minX : -6.5;
-        const wNoseX = noseX * cosA;
-        const wNoseY = -noseX * sinA;
-        const dxNose = p.x - wNoseX;
+      if (f.hasSupersonicMach) {
+        const dxNose = p.x - f.wNoseX;
         if (dxNose > 0) {
-          const mu = Math.asin(1 / Math.max(1.001, mach));
-          const coneR = dxNose * Math.tan(mu);
-          const radial = Math.hypot(p.y - wNoseY, p.z);
+          const coneR = dxNose * f.tanMu;
+          const dyN = p.y - f.wNoseY;
+          const radial = Math.sqrt(dyN * dyN + p.z * p.z);
           const distToShock = Math.abs(radial - coneR);
           if (distToShock < 0.7 && radial > 0.08) {
             const shockPulse = Math.exp(-distToShock / 0.3) * 0.4 * vInf;
-            v += ((p.y - wNoseY) / radial) * shockPulse;
+            v += (dyN / radial) * shockPulse;
             w += (p.z / radial) * shockPulse;
             u *= 0.92;
           }
@@ -1305,42 +1580,40 @@ export class FluidDynamics3D {
       }
 
       if (modelType === 'f22' && bx > 5.0) {
-        const jetPower = airspeed_kts >= 450 ? (airspeed_kts / 380) * 1.15 : 0.42;
+        const jetPower = airspeedKts >= 450 ? (airspeedKts / 380) * 1.15 : 0.42;
         for (const nz of [-0.67, 0.67]) {
-          const rJet = Math.hypot(bz - nz, by + 0.38);
+          const dzJ = bz - nz;
+          const dyJ = by + 0.38;
+          const rJet = Math.sqrt(dzJ * dzJ + dyJ * dyJ);
           if (rJet < 1.35) {
             u += jetPower * vInf * Math.exp(-rJet / 0.55);
           }
         }
       } else if (modelType === 'airliner' && bx > -0.6) {
+        const jetLen = bx + 0.6;
+        const jetWidth = 0.8 + jetLen * 0.045;
+        const jetLimit = jetWidth * 1.7;
+        const jetDecay = Math.exp(-jetLen / 18.0);
         for (const nz of [-3.6, 3.6]) {
-          const rJet = Math.hypot(bz - nz, by + 1.45);
-          const jetLen = bx + 0.6;
-          const jetWidth = 0.8 + jetLen * 0.045;
-          if (rJet < jetWidth * 1.7) {
-            u += 0.8 * vInf * Math.exp(-rJet / jetWidth) * Math.exp(-jetLen / 18.0);
+          const dzJ = bz - nz;
+          const dyJ = by + 1.45;
+          const rJet = Math.sqrt(dzJ * dzJ + dyJ * dyJ);
+          if (rJet < jetLimit) {
+            u += 0.8 * vInf * Math.exp(-rJet / jetWidth) * jetDecay;
           }
         }
       }
 
-      if (surfaceField && surfaceField.sample(bx, by, bz, _surfSample)) {
-        const dist = _surfSample.dist;
-        const dMin = surfaceField.dMin;
-        const blScale = Math.max(
-          0.48,
-          Math.min(1.15, (0.38 * rootChord + 0.75 * surfaceField.height) / 3.2)
-        );
-        const clearanceFloor = Math.max(0.06, dMin * 0.35);
-        const blThickness = (0.1 + visualViscosity * 0.42) * blScale;
-        const bHalo = Math.max(dMin + 0.14 * blScale, clearanceFloor + blThickness + 0.12 * blScale);
-
-        if (dist < bHalo) {
+      if (surfaceField) {
+        const dist = surfaceField.sampleDist(bx, by, bz);
+        if (dist !== null && dist < f.bHalo) {
+          surfaceField.sampleNormalAtDist(bx, by, bz, dist, _surfSample);
           const wnx = _surfSample.nx * cosA + _surfSample.ny * sinA;
           const wny = -_surfSample.nx * sinA + _surfSample.ny * cosA;
           const wnz = _surfSample.nz;
 
-          const denom = Math.max(0.05, bHalo - clearanceFloor);
-          const tWall = Math.max(0, Math.min(1, (bHalo - dist) / denom));
+          const denom = Math.max(0.05, f.bHalo - f.clearanceFloor);
+          const tWall = Math.max(0, Math.min(1, (f.bHalo - dist) / denom));
           const wBlend = tWall * tWall * (3 - 2 * tWall);
 
           const vDotN = u * wnx + v * wny + w * wnz;
@@ -1351,17 +1624,16 @@ export class FluidDynamics3D {
           }
 
           if (wnx < -0.45) {
-            const tangSpeed = Math.hypot(u, v, w);
+            const tangSpeed = Math.sqrt(u * u + v * v + w * w);
             const stagThresh = 0.35 * vInf;
             if (tangSpeed < stagThresh) {
               const splitGain = (1 - tangSpeed / stagThresh) * wBlend;
-              const bodyMidY = 0.5 * (surfaceField.minY + surfaceField.maxY);
               const splitDirY =
                 Math.abs(_surfSample.ny) >= 0.02
                   ? _surfSample.ny >= 0
                     ? 1
                     : -1
-                  : by >= bodyMidY
+                  : by >= f.bodyMidY
                     ? 1
                     : -1;
               v += splitDirY * 0.32 * vInf * splitGain;
@@ -1371,20 +1643,20 @@ export class FluidDynamics3D {
             }
           }
 
-          pressureSpeedOverride = Math.hypot(u, v, w);
+          pressureSpeedOverride = Math.sqrt(u * u + v * v + w * w);
 
-          const blEdge = clearanceFloor + blThickness;
+          const blEdge = f.clearanceFloor + f.blThickness;
           if (dist < blEdge) {
-            const yNorm = Math.max(0, Math.min(1, (dist - clearanceFloor) / Math.max(0.04, blThickness)));
+            const yNorm = Math.max(0, Math.min(1, (dist - f.clearanceFloor) / Math.max(0.04, f.blThickness)));
             const blFactor = 0.42 + 0.58 * (1 - Math.exp(-3.2 * yNorm * yNorm));
             u *= blFactor;
             v *= blFactor;
             w *= blFactor;
           }
 
-          if (dist < clearanceFloor) {
-            const pen = clearanceFloor - dist;
-            const cushion = Math.min(1.35 * vInf, (pen / Math.max(0.04, clearanceFloor)) * 0.85 * vInf);
+          if (dist < f.clearanceFloor) {
+            const pen = f.clearanceFloor - dist;
+            const cushion = Math.min(1.35 * vInf, (pen / Math.max(0.04, f.clearanceFloor)) * 0.85 * vInf);
             u += wnx * cushion;
             v += wny * cushion;
             w += wnz * cushion;
@@ -1402,11 +1674,24 @@ export class FluidDynamics3D {
       }
     }
 
-    const speed = Math.hypot(u, v, w);
+    const speed = Math.sqrt(u * u + v * v + w * w);
     const cpRefSpeed = pressureSpeedOverride >= 0 ? pressureSpeedOverride : speed;
     const cpIncompressible = computeRawCp(cpRefSpeed, vInf);
     const pressureCoeff = applyPrandtlGlauertCp(cpIncompressible, Math.max(0, mach));
     const pressureCoeffClamped = clampCpForColorMap(pressureCoeff, -3.5, 1.0);
+
+    if (out) {
+      out.u = u;
+      out.v = v;
+      out.w = w;
+      out.speed = speed;
+      out.cpIncompressible = cpIncompressible;
+      out.pressureCoeff = pressureCoeff;
+      out.pressureCoeffClamped = pressureCoeffClamped;
+      out.vorticity = vorticity;
+      out.isSeparated = isSeparated;
+      return out;
+    }
 
     return {
       u,
@@ -1421,11 +1706,19 @@ export class FluidDynamics3D {
     };
   }
 
+  public static getVelocity(
+    p: Vertex3D,
+    params: Fluid3DParams
+  ): Velocity3DResult {
+    return FluidDynamics3D.getVelocityPrepared(p, FluidDynamics3D.prepareField(params));
+  }
+
   public static traceStreamline(
     start: Vertex3D,
     params: Fluid3DParams,
     steps = 200,
-    ds = 0.22
+    ds = 0.22,
+    preparedField?: PreparedFluidField3D
   ): (Vertex3D & {
     speed: number;
     pressureCoeff: number;
@@ -1440,17 +1733,17 @@ export class FluidDynamics3D {
       vorticity: number;
       isSeparated: boolean;
     })[] = [];
-    const sf = params.surfaceField;
-    const bvh = params.bvhCollider;
+    const field = preparedField ?? FluidDynamics3D.prepareField(params);
+    const sf = field.surfaceField;
+    const bvh = field.bvhCollider;
     const clearance = sf ? Math.max(0.075, sf.dMin * 0.36) : 0.12;
-    const frame = FluidDynamics3D.getDynamicEmitterFrame(sf, 1.0, params.streamlineResolution ?? 1.0);
+    const frame = field.frame;
     const dsMax = frame.dsMax;
     const xExit = Math.max(22, frame.xRecycle + Math.max(4.5, frame.halfLength * 0.5));
     const yLimit = Math.max(9, frame.yHalf * 4.5);
     const zLimit = Math.max(14, frame.zHalf * 2.5);
-    const aoaRad = (params.aoaDeg * Math.PI) / 180;
-    const sinA = Math.sin(aoaRad);
-    const cosA = Math.cos(aoaRad);
+    const sinA = field.sinA;
+    const cosA = field.cosA;
 
     const enforceExteriorInPlace = (
       pt: Vertex3D,
@@ -1472,7 +1765,8 @@ export class FluidDynamics3D {
         } else if (sf) {
           const bx = pt.x * cosA - pt.y * sinA;
           const by = pt.x * sinA + pt.y * cosA;
-          if (sf.sample(bx, by, pt.z, _surfSample) && _surfSample.dist < clearance) {
+          const dist = sf.sampleDist(bx, by, pt.z);
+          if (dist !== null && dist < clearance) {
             const out = FluidDynamics3D.constrainToExterior(pt, params, clearance);
             pt.x = out.x;
             pt.y = out.y;
@@ -1489,6 +1783,14 @@ export class FluidDynamics3D {
 
     const midPt: Vertex3D = { x: 0, y: 0, z: 0 };
     const stepVel = { u: 0, v: 0, w: 0 };
+    const v1Out: Velocity3DResult = {
+      u: 0, v: 0, w: 0, speed: 0, cpIncompressible: 0,
+      pressureCoeff: 0, pressureCoeffClamped: 0, vorticity: 0, isSeparated: false,
+    };
+    const v2Out: Velocity3DResult = {
+      u: 0, v: 0, w: 0, speed: 0, cpIncompressible: 0,
+      pressureCoeff: 0, pressureCoeffClamped: 0, vorticity: 0, isSeparated: false,
+    };
 
     const subSteps = Math.max(4, Math.min(6, Math.ceil(ds / dsMax)));
     const subLen = ds / subSteps;
@@ -1496,19 +1798,32 @@ export class FluidDynamics3D {
     for (let i = 0; i < steps; i++) {
       if (cur.x > xExit || Math.abs(cur.y) > yLimit || Math.abs(cur.z) > zLimit) break;
 
-      let firstVel: Velocity3DResult | null = null;
+      let firstSpeed = 0;
+      let firstCp = 0;
+      let firstCpClamped = 0;
+      let firstVort = 0;
+      let firstSep = false;
+      let hasFirst = false;
+
       for (let sub = 0; sub < subSteps; sub++) {
-        const v1 = FluidDynamics3D.getVelocity(cur, params);
-        if (sub === 0) firstVel = v1;
+        FluidDynamics3D.getVelocityPrepared(cur, field, v1Out);
+        if (sub === 0) {
+          firstSpeed = v1Out.speed;
+          firstCp = v1Out.pressureCoeff;
+          firstCpClamped = v1Out.pressureCoeffClamped;
+          firstVort = v1Out.vorticity;
+          firstSep = v1Out.isSeparated;
+          hasFirst = true;
+        }
 
         let dx1: number, dy1: number, dz1: number;
-        if (v1.speed > 0.03) {
-          dx1 = v1.u / v1.speed;
-          dy1 = v1.v / v1.speed;
-          dz1 = v1.w / v1.speed;
+        if (v1Out.speed > 0.03) {
+          dx1 = v1Out.u / v1Out.speed;
+          dy1 = v1Out.v / v1Out.speed;
+          dz1 = v1Out.w / v1Out.speed;
         } else {
           const yBias = cur.y >= frame.yMid ? 0.55 : -0.55;
-          const len = Math.hypot(0.65, yBias);
+          const len = Math.sqrt(0.65 * 0.65 + yBias * yBias);
           dx1 = 0.65 / len;
           dy1 = yBias / len;
           dz1 = 0;
@@ -1519,15 +1834,15 @@ export class FluidDynamics3D {
         midPt.z = cur.z + dz1 * (subLen * 0.5);
         const midDeflected = enforceExteriorInPlace(midPt, null);
 
-        const v2 = FluidDynamics3D.getVelocity(midPt, params);
-        stepVel.u = v2.u;
-        stepVel.v = v2.v;
-        stepVel.w = v2.w;
+        FluidDynamics3D.getVelocityPrepared(midPt, field, v2Out);
+        stepVel.u = v2Out.u;
+        stepVel.v = v2Out.v;
+        stepVel.w = v2Out.w;
         if (bvh && midDeflected) {
           bvh.deflectWorldPointAndVelocity(midPt, stepVel, params.aoaDeg, clearance + 0.012, sf);
         }
 
-        const spd2 = Math.hypot(stepVel.u, stepVel.v, stepVel.w);
+        const spd2 = Math.sqrt(stepVel.u * stepVel.u + stepVel.v * stepVel.v + stepVel.w * stepVel.w);
         let dx2: number, dy2: number, dz2: number;
         if (spd2 > 0.03) {
           dx2 = stepVel.u / spd2;
@@ -1535,7 +1850,7 @@ export class FluidDynamics3D {
           dz2 = stepVel.w / spd2;
         } else {
           const yBias = midPt.y >= frame.yMid ? 0.55 : -0.55;
-          const len = Math.hypot(0.65, yBias);
+          const len = Math.sqrt(0.65 * 0.65 + yBias * yBias);
           dx2 = 0.65 / len;
           dy2 = yBias / len;
           dz2 = 0;
@@ -1547,16 +1862,16 @@ export class FluidDynamics3D {
         enforceExteriorInPlace(cur, stepVel);
       }
 
-      if (firstVel) {
+      if (hasFirst) {
         points.push({
           x: cur.x,
           y: cur.y,
           z: cur.z,
-          speed: firstVel.speed,
-          pressureCoeff: firstVel.pressureCoeff,
-          pressureCoeffClamped: firstVel.pressureCoeffClamped,
-          vorticity: firstVel.vorticity,
-          isSeparated: firstVel.isSeparated,
+          speed: firstSpeed,
+          pressureCoeff: firstCp,
+          pressureCoeffClamped: firstCpClamped,
+          vorticity: firstVort,
+          isSeparated: firstSep,
         });
       }
     }

@@ -7,6 +7,7 @@ import {
   packHeatmapRequestBinary,
   unpackFlowField3DBinary,
   unpackHeatmapColorsBinary,
+  unpackHeatmapColorsAnyBinary,
 } from '../../src/shared/cfdContracts.ts';
 
 describe('Server Express 3D CFD API & Mesh Validation', () => {
@@ -221,5 +222,151 @@ describe('Server Express 3D CFD API & Mesh Validation', () => {
     expect(report.nonManifoldEdgeCount).toBeGreaterThanOrEqual(1);
     expect(report.disconnectedComponents).toBe(2);
     expect(report.warnings.length).toBeGreaterThan(0);
+  });
+
+  it('supports cached meshKey + compact AFH8 Uint8 heatmap transfers and returns 412 on uncached geometry miss', async () => {
+    const missReq = packHeatmapRequestBinary(
+      {
+        modelType: 'f22',
+        aoaDeg: 8,
+        mach: 0.45,
+        airspeed_kts: 300,
+        flapsDeg: 0,
+        cl: 0.85,
+        cd: 0.05,
+        isStalled: false,
+        vertexCount: 3,
+        meshKey: 'uncached_test_mesh_v1',
+        colorFormat: 'u8',
+      },
+      new Float32Array(0),
+      new Float32Array(0)
+    );
+    const missRes = await fetch(`${baseUrl}/surface-heatmap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: missReq,
+    });
+    expect(missRes.status).toBe(412);
+
+    // Upload geometry once (vertex 0: forward stagnation nose, vertex 1: upper wing suction crest, vertex 2: lower compression)
+    const seedReq = packHeatmapRequestBinary(
+      {
+        modelType: 'f22',
+        aoaDeg: 8,
+        mach: 0.45,
+        airspeed_kts: 300,
+        flapsDeg: 0,
+        cl: 0.95,
+        cd: 0.06,
+        isStalled: false,
+        vertexCount: 3,
+        meshKey: 'cached_test_mesh_v1',
+        colorFormat: 'u8',
+      },
+      new Float32Array([-3.0, 0.0, 0.0, -1.8, 0.25, 1.0, -1.2, -0.25, 1.0]),
+      new Float32Array([-1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, -1.0, 0.0])
+    );
+    const seedRes = await fetch(`${baseUrl}/surface-heatmap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: seedReq,
+    });
+    expect(seedRes.status).toBe(200);
+    const seedColors = unpackHeatmapColorsAnyBinary(await seedRes.arrayBuffer());
+    expect(seedColors.format).toBe('u8');
+    expect(seedColors.data.length).toBe(9);
+    // Forward nose stagnation (v0) should be warm red/amber (high R, low B), upper suction crest (v1) cool cyan/blue (higher B than R)
+    expect(seedColors.data[0]).toBeGreaterThan(seedColors.data[2]);
+    expect(seedColors.data[5]).toBeGreaterThan(seedColors.data[3]);
+
+    // Subsequent AoA update omits vertex buffers using cached meshKey
+    const hitReq = packHeatmapRequestBinary(
+      {
+        modelType: 'f22',
+        aoaDeg: 14,
+        mach: 0.45,
+        airspeed_kts: 300,
+        flapsDeg: 0,
+        cl: 1.35,
+        cd: 0.11,
+        isStalled: false,
+        vertexCount: 3,
+        meshKey: 'cached_test_mesh_v1',
+        colorFormat: 'u8',
+      },
+      new Float32Array(0),
+      new Float32Array(0)
+    );
+    const hitRes = await fetch(`${baseUrl}/surface-heatmap`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/octet-stream' },
+      body: hitReq,
+    });
+    expect(hitRes.status).toBe(200);
+    const hitColors = unpackHeatmapColorsAnyBinary(await hitRes.arrayBuffer());
+    expect(hitColors.format).toBe('u8');
+    expect(hitColors.data.length).toBe(9);
+  });
+
+  it('compresses large /flow-field responses with gzip and preserves Eulerian grid across streamline slider tweaks', async () => {
+    const res1 = await fetch(`${baseUrl}/flow-field`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip',
+      },
+      body: JSON.stringify({
+        modelType: 'naca2412',
+        aoaDeg: 6,
+        airspeed_kts: 220,
+        mach: 0.33,
+        altitude_ft: 2000,
+        flapsDeg: 0,
+        viscosity: 0.2,
+        isStalled: false,
+        cl: 0.82,
+        cd: 0.03,
+        streamlineCount: 14,
+        layerGap: 0.55,
+        includeStreamlines: true,
+        includeQuiver: true,
+      }),
+    });
+    expect(res1.status).toBe(200);
+    expect(res1.headers.get('content-encoding')).toBe('gzip');
+    const u1 = unpackFlowField3DBinary(await res1.arrayBuffer());
+
+    const res2 = await fetch(`${baseUrl}/flow-field`, {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept-Encoding': 'gzip',
+      },
+      body: JSON.stringify({
+        modelType: 'naca2412',
+        aoaDeg: 6,
+        airspeed_kts: 220,
+        mach: 0.33,
+        altitude_ft: 2000,
+        flapsDeg: 0,
+        viscosity: 0.2,
+        isStalled: false,
+        cl: 0.82,
+        cd: 0.03,
+        streamlineCount: 28,
+        layerGap: 0.75,
+        includeStreamlines: true,
+        includeQuiver: true,
+      }),
+    });
+    expect(res2.status).toBe(200);
+    const u2 = unpackFlowField3DBinary(await res2.arrayBuffer());
+
+    expect(u2.meta.streamlines.length).toBeGreaterThan(u1.meta.streamlines.length);
+    // Eulerian grid from tier-1 cache matches identically when only streamline sliders change
+    expect(u2.grid.data.length).toBe(u1.grid.data.length);
+    expect(u2.grid.data[0]).toBe(u1.grid.data[0]);
+    expect(u2.grid.data[12345]).toBe(u1.grid.data[12345]);
   });
 });

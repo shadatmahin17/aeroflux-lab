@@ -54,12 +54,14 @@ interface WindTunnelCanvas3DProps {
   params: SimulationParams;
   onParamChange: <K extends keyof SimulationParams>(key: K, value: SimulationParams[K]) => void;
   telemetry: AeroTelemetry;
+  telemetrySynced?: boolean;
   isPaused: boolean;
   onOpenWebGL?: () => void;
   onOpenModelInspector?: () => void;
   customGlbCalibration?: AeroCalibration | null;
   customAirfoilCoords?: [number, number][] | null;
   customGlbGeometryHash?: string | null;
+  onProcessingChange?: (busy: boolean, label: string) => void;
 }
 
 interface CameraState {
@@ -82,30 +84,46 @@ const _canvasScratchVel: GridSampleOut = {
 };
 
 /**
- * Maps aerodynamic local pressure coefficient Cp to a scientific CFD colormap
- * (Royal Blue = Suction peak -> Cyan -> Emerald -> Amber -> Crimson Stagnation)
+ * Maps aerodynamic local pressure coefficient Cp in [-2.5, +1.0] to the exact 5-stop
+ * CFD legend colormap (#2563eb -> #22d3ee -> #34d399 -> #fbbf24 -> #dc2626).
  */
-function getCfdHeatmapColor(cp: number, isStalled: boolean): string {
-  if (isStalled) return '#ef4444'; // Boundary layer turbulent separation
-  // Clamp Cp to range -2.8 (extreme suction) to +1.0 (stagnation)
-  const norm = Math.max(0, Math.min(1, (cp - (-2.8)) / 3.8));
-  if (norm < 0.22) return '#0284c7'; // Deep Suction Royal Blue
-  if (norm < 0.42) return '#00f0ff'; // Suction Peak Electric Cyan
-  if (norm < 0.62) return '#10b981'; // Attached Laminar Emerald
-  if (norm < 0.82) return '#f59e0b'; // Dynamic Compression Amber
-  return '#ef4444'; // Dynamic Ram Stagnation Crimson
+const CP_COLORS: ReadonlyArray<[number, number, number, number]> = [
+  [0.0, 37, 99, 235],
+  [0.25, 34, 211, 238],
+  [0.5, 52, 211, 153],
+  [0.75, 251, 191, 36],
+  [1.0, 220, 38, 38],
+];
+
+function getCfdHeatmapColor(cp: number, isSeparatedWake: boolean): string {
+  const effectiveCp = isSeparatedWake ? Math.max(-0.55, cp * 0.35) : cp;
+  const t = Math.max(0, Math.min(1, (effectiveCp - (-2.5)) / 3.5));
+  for (let i = 0; i < CP_COLORS.length - 1; i++) {
+    const a = CP_COLORS[i];
+    const b = CP_COLORS[i + 1];
+    if (t <= b[0] || i === CP_COLORS.length - 2) {
+      const f = Math.max(0, Math.min(1, (t - a[0]) / Math.max(1e-6, b[0] - a[0])));
+      const r = Math.round(a[1] + (b[1] - a[1]) * f);
+      const g = Math.round(a[2] + (b[2] - a[2]) * f);
+      const bl = Math.round(a[3] + (b[3] - a[3]) * f);
+      return `rgb(${r},${g},${bl})`;
+    }
+  }
+  return '#dc2626';
 }
 
 export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
   params,
   onParamChange,
   telemetry,
+  telemetrySynced = true,
   isPaused,
   onOpenWebGL,
   onOpenModelInspector,
   customGlbCalibration = null,
   customAirfoilCoords = null,
   customGlbGeometryHash = null,
+  onProcessingChange,
 }) => {
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
@@ -132,6 +150,31 @@ export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
   // Server-generated procedural mesh & 3D Eulerian flow field refs
   const meshDataRef = useRef<ProceduralMeshResponse | null>(null);
   const flowFieldRef = useRef<FlowField3DResult | null>(null);
+  const [isMeshUpdating, setIsMeshUpdating] = useState<boolean>(false);
+  const [isFlowUpdating, setIsFlowUpdating] = useState<boolean>(false);
+  const meshReqIdRef = useRef<number>(0);
+  const flowReqIdRef = useRef<number>(0);
+  const onProcessingChangeRef = useRef(onProcessingChange);
+  onProcessingChangeRef.current = onProcessingChange;
+
+  const processingLabel = isFlowUpdating
+    ? 'Updating 3D Flow Field…'
+    : isMeshUpdating
+      ? 'Building 3D Mesh…'
+      : !telemetrySynced
+        ? 'Solving Aerodynamics…'
+        : '';
+  const isEffectBusy = processingLabel.length > 0;
+
+  useEffect(() => {
+    onProcessingChangeRef.current?.(isEffectBusy, processingLabel);
+  }, [isEffectBusy, processingLabel]);
+
+  useEffect(() => {
+    return () => {
+      onProcessingChangeRef.current?.(false, '');
+    };
+  }, []);
 
   // Lagrangian PIV tracer pool & unsteady simulation clock for 2D-projected fallback renderer
   const CANVAS_PIV_COUNT = 1200;
@@ -156,31 +199,35 @@ export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
   // Fetch procedural 3D aircraft geometry from server whenever airframe configuration changes
   useEffect(() => {
     const ac = new AbortController();
-    const timer = window.setTimeout(() => {
-      void fetchProceduralMesh(
-        {
-          modelType: params.modelType,
-          flapsDeg: params.flaps_deg,
-          aoaDeg: 0,
-          airspeedKts: params.airspeed_kts,
-          liftForceN: telemetry.lift_N,
-          normalizeToTunnel: false,
-          customAirfoilCoords:
-            params.modelType === 'custom_airfoil' ? customAirfoilCoords : null,
-        },
-        ac.signal
-      )
-        .then((res) => {
-          if (!ac.signal.aborted) {
-            meshDataRef.current = res;
-          }
-        })
-        .catch(() => {
-          // ignore aborts
-        });
-    }, meshDataRef.current ? 40 : 0);
+    const reqId = ++meshReqIdRef.current;
+    setIsMeshUpdating(true);
+    void fetchProceduralMesh(
+      {
+        modelType: params.modelType,
+        flapsDeg: params.flaps_deg,
+        aoaDeg: 0,
+        airspeedKts: params.airspeed_kts,
+        liftForceN: telemetry.lift_N,
+        normalizeToTunnel: false,
+        customAirfoilCoords:
+          params.modelType === 'custom_airfoil' ? customAirfoilCoords : null,
+      },
+      ac.signal
+    )
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          meshDataRef.current = res;
+        }
+      })
+      .catch(() => {
+        // ignore aborts
+      })
+      .finally(() => {
+        if (meshReqIdRef.current === reqId) {
+          setIsMeshUpdating(false);
+        }
+      });
     return () => {
-      window.clearTimeout(timer);
       ac.abort();
     };
   }, [
@@ -194,53 +241,59 @@ export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
 
   // Fetch server-baked 3D Eulerian grid, streamlines & quiver vectors
   useEffect(() => {
+    if (!telemetrySynced) return;
     const ac = new AbortController();
-    const timer = window.setTimeout(() => {
-      void fetchFlowField3D(
-        {
-          modelType: params.modelType,
-          aoaDeg: params.angle_of_attack,
-          airspeed_kts: params.airspeed_kts,
-          mach: telemetry.mach,
-          altitude_ft: params.altitude_ft,
-          flapsDeg: params.flaps_deg,
-          viscosity: params.viscosity,
-          isStalled: telemetry.isStalled,
-          cl: telemetry.cl,
-          cd: telemetry.cd,
-          timeSec: simTimeRef.current,
-          rakeSpread: params.rake_spread ?? 1.0,
-          layerGap: params.layer_gap ?? 1.1,
-          streamlineResolution: params.streamline_resolution ?? 1.0,
-          streamlineCount: Math.min(48, Math.max(2, Math.round(params.streamline_count ?? 18))),
-          smokeDensity: params.smoke_density,
-          includeStreamlines: params.show_streamlines,
-          includeQuiver: params.show_quiver,
-          unifiedRake: false,
-          geometryHash: params.modelType === 'custom_glb' ? customGlbGeometryHash : null,
-          flipNose: Boolean(params.customGlbFlipNose),
-          yawDeg: params.customGlbYawDeg ?? 0,
-          customAirfoilCoords:
-            params.modelType === 'custom_airfoil' ? customAirfoilCoords : null,
-          calibration: params.modelType === 'custom_glb' ? customGlbCalibration : null,
-        },
-        ac.signal
-      )
-        .then((res) => {
-          if (!ac.signal.aborted) {
-            flowFieldRef.current = res;
-          }
-        })
-        .catch(() => {
-          // ignore aborts
-        });
-    }, flowFieldRef.current ? 60 : 0);
+    const reqId = ++flowReqIdRef.current;
+    setIsFlowUpdating(true);
+    void fetchFlowField3D(
+      {
+        modelType: params.modelType,
+        aoaDeg: params.angle_of_attack,
+        airspeed_kts: params.airspeed_kts,
+        mach: telemetry.mach,
+        altitude_ft: params.altitude_ft,
+        flapsDeg: params.flaps_deg,
+        viscosity: params.viscosity,
+        isStalled: telemetry.isStalled,
+        cl: telemetry.cl,
+        cd: telemetry.cd,
+        timeSec: simTimeRef.current,
+        rakeSpread: params.rake_spread ?? 1.0,
+        layerGap: params.layer_gap ?? 1.1,
+        streamlineResolution: params.streamline_resolution ?? 1.0,
+        streamlineCount: Math.min(48, Math.max(2, Math.round(params.streamline_count ?? 18))),
+        smokeDensity: params.smoke_density,
+        includeStreamlines: params.show_streamlines,
+        includeQuiver: true,
+        unifiedRake: false,
+        geometryHash: params.modelType === 'custom_glb' ? customGlbGeometryHash : null,
+        flipNose: Boolean(params.customGlbFlipNose),
+        yawDeg: params.customGlbYawDeg ?? 0,
+        customAirfoilCoords:
+          params.modelType === 'custom_airfoil' ? customAirfoilCoords : null,
+        calibration: params.modelType === 'custom_glb' ? customGlbCalibration : null,
+      },
+      ac.signal
+    )
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          flowFieldRef.current = res;
+        }
+      })
+      .catch(() => {
+        // ignore aborts
+      })
+      .finally(() => {
+        if (flowReqIdRef.current === reqId) {
+          setIsFlowUpdating(false);
+        }
+      });
 
     return () => {
-      window.clearTimeout(timer);
       ac.abort();
     };
   }, [
+    telemetrySynced,
     params.modelType,
     params.angle_of_attack,
     params.airspeed_kts,
@@ -253,7 +306,6 @@ export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
     params.streamline_resolution,
     params.streamline_count,
     params.show_streamlines,
-    params.show_quiver,
     params.flowDomainVersion,
     params.customAirfoilVersion,
     params.customGlbVersion,
@@ -724,26 +776,40 @@ export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
         // Incandescent afterburner flameholder throat glow
         dynamicColor = params.airspeed_kts >= 460 ? '#fbbf24' : '#334155';
       } else if (params.show_heatmap) {
-        // REAL-TIME CFD SURFACE PRESSURE HEATMAP MODE
-        // Local pressure coefficient Cp estimation
+        const chordFrac = face.chordFraction ?? 0.35;
+        const betaPg = telemetry.mach < 0.82
+          ? 1 / Math.sqrt(Math.max(0.25, 1 - telemetry.mach * telemetry.mach))
+          : 1 / Math.sqrt(Math.max(0.22, Math.abs(telemetry.mach * telemetry.mach - 1) + 0.35));
+        const isCylinder = params.modelType === 'cylinder';
         let localCp = 0.0;
-        if (norm.x < -0.3) {
-          // Stagnation face facing relative wind
-          localCp = 0.5 + Math.abs(norm.x) * 0.5;
-        } else if (face.isWing || norm.y > 0.05) {
-          if (norm.y > 0.05) {
-            // Upper suction crest
-            const chordFrac = face.chordFraction ?? 0.3;
-            const suctionPeak = Math.max(0.3, telemetry.cl) * (1.8 / Math.sqrt(Math.max(0.08, chordFrac)));
-            localCp = -suctionPeak;
+        let isWake = false;
+
+        if (norm.x < -0.22) {
+          // Windward stagnation compression face
+          localCp = Math.min(1.0, 0.2 + Math.pow(-norm.x, 1.35) * 0.8 * Math.min(1.3, 1 + 0.25 * telemetry.mach * telemetry.mach));
+        } else if (isCylinder) {
+          if (norm.x > 0.15) {
+            localCp = -0.35;
+            isWake = true;
           } else {
-            // Lower compression
-            localCp = Math.max(0, telemetry.cl * 0.45);
+            localCp = -1.65 * Math.max(0, Math.abs(norm.y) - 0.15);
+          }
+        } else if (telemetry.isStalled && norm.y > 0.05 && chordFrac > 0.22) {
+          localCp = -0.38;
+          isWake = true;
+        } else if (face.isWing || Math.abs(norm.y) > 0.05) {
+          if (norm.y > 0.05) {
+            const crest = Math.exp(-Math.pow((chordFrac - 0.18) / 0.22, 2)) * 1.15;
+            const kuttaFade = 1 - Math.pow(chordFrac, 2.2) * 0.72;
+            const liftMag = Math.max(0.18, telemetry.cl);
+            localCp = Math.max(-2.5, -liftMag * (0.55 + crest) * kuttaFade * norm.y * Math.min(1.5, betaPg));
+          } else if (norm.y < -0.05) {
+            localCp = Math.min(0.85, Math.max(-0.2, telemetry.cl * 0.38 * (-norm.y)));
           }
         } else {
-          localCp = norm.y < -0.1 ? 0.3 : -0.2;
+          localCp = -0.05 * Math.min(1.2, betaPg);
         }
-        dynamicColor = getCfdHeatmapColor(localCp, telemetry.isStalled);
+        dynamicColor = getCfdHeatmapColor(localCp, isWake);
       } else if (telemetry.isStalled && (face.isWing || norm.y > 0.15)) {
         // Dynamic Stall Warning: Boundary layer separation in incandescent crimson
         dynamicColor = '#ef4444';
@@ -1277,6 +1343,17 @@ export const WindTunnelCanvas3D: React.FC<WindTunnelCanvas3DProps> = ({
         onWheel={handleWheel}
         className="w-full h-full block touch-none cursor-grab active:cursor-grabbing"
       />
+
+      {isEffectBusy && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#151A1E]/95 border border-[#38BDF8]/50 shadow-lg text-xs font-mono text-sky-200 whitespace-nowrap"
+        >
+          <span className="w-3.5 h-3.5 rounded-full border-2 border-slate-600 border-t-[#38BDF8] animate-spin shrink-0" />
+          <span>{processingLabel}</span>
+        </div>
+      )}
 
       {/* Top Left: 3D Aircraft Model Telemetry Overlay */}
       <div className="absolute top-2.5 left-2.5 right-36 sm:right-auto flex flex-col items-start gap-1.5 pointer-events-none">

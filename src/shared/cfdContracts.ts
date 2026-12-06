@@ -381,6 +381,8 @@ export interface SurfaceHeatmapMeta {
   flapsDeg?: number;
   isStalled?: boolean;
   vertexCount: number;
+  meshKey?: string;
+  colorFormat?: 'f32' | 'u8';
 }
 
 export interface DynamicEmitterFrame {
@@ -563,6 +565,7 @@ export interface Report3DRequest {
 const MAGIC_AF3D = 0x44334641; // 'AF3D' little-endian
 const MAGIC_AFHM = 0x4d484641; // 'AFHM' little-endian
 const MAGIC_AFHC = 0x43484641; // 'AFHC' little-endian
+const MAGIC_AFH8 = 0x38484641; // 'AFH8' little-endian (Uint8 RGB, 4x smaller)
 
 export function packFlowField3DBinary(meta: FlowField3DMeta, gridData: Float32Array): ArrayBuffer {
   const metaJson = JSON.stringify(meta);
@@ -658,7 +661,17 @@ export function unpackHeatmapRequestBinary(buffer: ArrayBuffer): {
   ) as SurfaceHeatmapMeta;
   const floatLen = Math.floor((buffer.byteLength - alignedOffset) / 4);
   const expected = meta.vertexCount * 3;
-  if (meta.vertexCount <= 0 || floatLen < expected * 2) {
+  if (meta.vertexCount <= 0) {
+    throw new Error('AFHM vertexCount must be positive.');
+  }
+  if (floatLen === 0 && meta.meshKey) {
+    return {
+      meta,
+      positions: new Float32Array(0),
+      normals: new Float32Array(0),
+    };
+  }
+  if (floatLen < expected * 2) {
     throw new Error('AFHM vertex position/normal buffer size mismatch.');
   }
   const positions = new Float32Array(buffer, alignedOffset, expected);
@@ -672,6 +685,15 @@ export function packHeatmapColorsBinary(colors: Float32Array): ArrayBuffer {
   view.setUint32(0, MAGIC_AFHC, true);
   view.setUint32(4, Math.floor(colors.length / 3), true);
   new Float32Array(buf, 8, colors.length).set(colors);
+  return buf;
+}
+
+export function packHeatmapColorsU8Binary(colors: Uint8Array): ArrayBuffer {
+  const buf = new ArrayBuffer(8 + colors.byteLength);
+  const view = new DataView(buf);
+  view.setUint32(0, MAGIC_AFH8, true);
+  view.setUint32(4, Math.floor(colors.length / 3), true);
+  new Uint8Array(buf, 8, colors.length).set(colors);
   return buf;
 }
 
@@ -689,6 +711,38 @@ export function unpackHeatmapColorsBinary(buffer: ArrayBuffer): Float32Array {
     throw new Error('Truncated AFHC color buffer.');
   }
   return new Float32Array(buffer, 8, expectedFloats);
+}
+
+export function unpackHeatmapColorsAnyBinary(buffer: ArrayBuffer): {
+  format: 'f32' | 'u8';
+  data: Float32Array | Uint8Array;
+} {
+  if (buffer.byteLength < 8) {
+    throw new Error('Invalid heatmap response.');
+  }
+  const view = new DataView(buffer);
+  const magic = view.getUint32(0, true);
+  const vertCount = view.getUint32(4, true);
+  const expected = vertCount * 3;
+  if (magic === MAGIC_AFH8) {
+    if (buffer.byteLength < 8 + expected) {
+      throw new Error('Truncated AFH8 color buffer.');
+    }
+    return {
+      format: 'u8',
+      data: new Uint8Array(buffer, 8, expected),
+    };
+  }
+  if (magic === MAGIC_AFHC) {
+    if (buffer.byteLength < 8 + expected * 4) {
+      throw new Error('Truncated AFHC color buffer.');
+    }
+    return {
+      format: 'f32',
+      data: new Float32Array(buffer, 8, expected),
+    };
+  }
+  throw new Error('Invalid heatmap magic header.');
 }
 
 // ---------------------------------------------------------------------------

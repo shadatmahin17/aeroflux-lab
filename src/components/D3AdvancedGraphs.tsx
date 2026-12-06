@@ -69,7 +69,6 @@ export const D3AdvancedGraphs: React.FC<D3AdvancedGraphsProps> = ({
 
   const containerRef = useRef<HTMLDivElement>(null);
   const svgRef = useRef<SVGSVGElement>(null);
-  const hasLoadedEnvRef = useRef(false);
   const [dims, setDims] = useState<{ width: number; height: number }>({
     width: 372,
     height: 240,
@@ -98,32 +97,27 @@ export const D3AdvancedGraphs: React.FC<D3AdvancedGraphsProps> = ({
   // 1 & 2. Fetch 99-point Flight Envelope Matrix + 51-point Drag Stack from backend API
   useEffect(() => {
     const ac = new AbortController();
-    const delayMs = hasLoadedEnvRef.current ? 110 : 0;
-    const timer = window.setTimeout(() => {
-      void fetchFlightEnvelope(
-        {
-          modelType,
-          angle_of_attack: currentAoa,
-          airspeed_kts: airspeedKts,
-          altitude_ft: altitudeFt,
-          flaps_deg: flapsDeg,
-          customAirfoil,
-          customGlb,
-        },
-        ac.signal
-      )
-        .then((res) => {
-          if (!ac.signal.aborted) {
-            hasLoadedEnvRef.current = true;
-            setEnvelopeResponse(res);
-          }
-        })
-        .catch(() => {
-          // ignore aborted requests
-        });
-    }, delayMs);
+    void fetchFlightEnvelope(
+      {
+        modelType,
+        angle_of_attack: currentAoa,
+        airspeed_kts: airspeedKts,
+        altitude_ft: altitudeFt,
+        flaps_deg: flapsDeg,
+        customAirfoil,
+        customGlb,
+      },
+      ac.signal
+    )
+      .then((res) => {
+        if (!ac.signal.aborted) {
+          setEnvelopeResponse(res);
+        }
+      })
+      .catch(() => {
+        // ignore aborted requests
+      });
     return () => {
-      window.clearTimeout(timer);
       ac.abort();
     };
   }, [modelType, currentAoa, airspeedKts, altitudeFt, flapsDeg, customGlbVersion, customAirfoil, customGlb]);

@@ -1,3 +1,5 @@
+import { gzip } from 'node:zlib';
+import { promisify } from 'node:util';
 import express, { type NextFunction, type Request, type Response, type Router } from 'express';
 import {
   SOLVER_LABEL_3D,
@@ -21,7 +23,53 @@ import {
   bakeFlowField3D,
   buildProceduralMeshDto,
   computeSurfaceHeatmapColors,
+  SurfaceHeatmapGeometryMissError,
 } from '../cfd3d/flowFieldBaker.ts';
+
+const gzipAsync = promisify(gzip);
+
+function clientAcceptsGzip(req: Request): boolean {
+  const accept = req.headers['accept-encoding'];
+  if (typeof accept !== 'string') return false;
+  return /\bgzip\b/i.test(accept);
+}
+
+async function sendBinaryResponse(
+  req: Request,
+  res: Response,
+  raw: ArrayBuffer,
+  signal?: AbortSignal
+): Promise<void> {
+  const rawBuf = Buffer.from(raw);
+  res.setHeader('Content-Type', 'application/octet-stream');
+  res.setHeader('Cache-Control', 'no-store');
+  if (rawBuf.byteLength > 2048 && clientAcceptsGzip(req)) {
+    const compressed = await gzipAsync(rawBuf, { level: 1 });
+    if (signal?.aborted || res.writableEnded) return;
+    res.setHeader('Content-Encoding', 'gzip');
+    res.setHeader('Vary', 'Accept-Encoding');
+    res.send(compressed);
+    return;
+  }
+  if (signal?.aborted || res.writableEnded) return;
+  res.send(rawBuf);
+}
+
+async function sendJsonMaybeGzip(req: Request, res: Response, data: unknown): Promise<void> {
+  if (clientAcceptsGzip(req)) {
+    const jsonStr = JSON.stringify(data);
+    if (jsonStr.length > 4096) {
+      const compressed = await gzipAsync(Buffer.from(jsonStr, 'utf8'), { level: 4 });
+      if (res.writableEnded) return;
+      res.setHeader('Content-Type', 'application/json; charset=utf-8');
+      res.setHeader('Content-Encoding', 'gzip');
+      res.setHeader('Vary', 'Accept-Encoding');
+      res.send(compressed);
+      return;
+    }
+  }
+  res.json(data);
+}
 import {
   analyzeGlbBuffer,
   reanalyzeCachedGeometry,
@@ -194,7 +242,7 @@ export function createCfd3dRouter(): Router {
     });
   });
 
-  router.post('/solve', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/solve', async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!isPlainObject(req.body)) {
         throw new HttpValidationError('Request body must be a JSON object.', 400);
@@ -210,13 +258,13 @@ export function createCfd3dRouter(): Router {
         includeSweeps: req.body.includeSweeps === undefined ? true : Boolean(req.body.includeSweeps),
       };
       const result = solve3DFull(payload);
-      res.json(result);
+      await sendJsonMaybeGzip(req, res, result);
     } catch (err) {
       next(err);
     }
   });
 
-  router.post('/envelope', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/envelope', async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!isPlainObject(req.body)) {
         throw new HttpValidationError('Request body must be a JSON object.', 400);
@@ -230,7 +278,7 @@ export function createCfd3dRouter(): Router {
         customAirfoil: validateCustomAirfoil(req.body.customAirfoil),
         customGlb: validateCustomGlb(req.body.customGlb),
       };
-      res.json(computeFlightEnvelopeMatrix(payload));
+      await sendJsonMaybeGzip(req, res, computeFlightEnvelopeMatrix(payload));
     } catch (err) {
       next(err);
     }
@@ -363,7 +411,7 @@ export function createCfd3dRouter(): Router {
     }
   });
 
-  router.post('/procedural-mesh', (req: Request, res: Response, next: NextFunction) => {
+  router.post('/procedural-mesh', async (req: Request, res: Response, next: NextFunction) => {
     try {
       if (!isPlainObject(req.body)) {
         throw new HttpValidationError('Request body must be a JSON object.', 400);
@@ -378,7 +426,7 @@ export function createCfd3dRouter(): Router {
           req.body.normalizeToTunnel === undefined ? true : Boolean(req.body.normalizeToTunnel),
         customAirfoilCoords: validateCustomCoords(req.body.customAirfoilCoords),
       };
-      res.json(buildProceduralMeshDto(payload));
+      await sendJsonMaybeGzip(req, res, buildProceduralMeshDto(payload));
     } catch (err) {
       next(err);
     }
@@ -387,7 +435,7 @@ export function createCfd3dRouter(): Router {
   router.post(
     '/surface-heatmap',
     express.raw({ type: 'application/octet-stream', limit: '32mb' }),
-    (req: Request, res: Response, next: NextFunction) => {
+    async (req: Request, res: Response, next: NextFunction) => {
       try {
         const body = req.body;
         if (!Buffer.isBuffer(body) || body.byteLength < 16) {
@@ -401,10 +449,15 @@ export function createCfd3dRouter(): Router {
         assertFiniteNumber(meta.vertexCount, 'vertexCount', 1, 2_000_000);
 
         const outBuf = computeSurfaceHeatmapColors(meta, positions, normals);
-        res.setHeader('Content-Type', 'application/octet-stream');
-        res.setHeader('Cache-Control', 'no-store');
-        res.send(Buffer.from(outBuf));
+        await sendBinaryResponse(req, res, outBuf);
       } catch (err) {
+        if (err instanceof SurfaceHeatmapGeometryMissError) {
+          res.status(412).json({
+            error: err.message,
+            code: 'HEATMAP_GEOMETRY_MISSING',
+          });
+          return;
+        }
         if (err instanceof HttpValidationError) {
           next(err);
           return;
@@ -454,9 +507,7 @@ export function createCfd3dRouter(): Router {
       if (tracker.signal.aborted || res.writableEnded) {
         return;
       }
-      res.setHeader('Content-Type', 'application/octet-stream');
-      res.setHeader('Cache-Control', 'no-store');
-      res.send(Buffer.from(ab));
+      await sendBinaryResponse(req, res, ab, tracker.signal);
     } catch (err) {
       if ((err as Error)?.name === 'AbortError' || tracker.signal.aborted) {
         if (!res.headersSent) {

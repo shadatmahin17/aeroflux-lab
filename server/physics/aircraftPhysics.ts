@@ -470,6 +470,14 @@ export function computeModelAlphaSweep(
   });
 }
 
+interface CachedSweeps {
+  polarSweep: PolarSweepPoint[];
+  alphaSweep: AlphaSweepResult['points'];
+}
+
+const MAX_SWEEP_CACHE = 32;
+const sweepCache = new Map<string, CachedSweeps>();
+
 export function solve3DFull(req: Solve3DRequest): Solve3DResponse {
   const {
     modelType,
@@ -499,37 +507,60 @@ export function solve3DFull(req: Solve3DRequest): Solve3DResponse {
     resolvedModel.flapCapable ? Math.max(0, flaps_deg) : 0
   );
 
-  const polarSweep: PolarSweepPoint[] = [];
+  let polarSweep: PolarSweepPoint[] = [];
   let alphaSweepPts: AlphaSweepResult['points'] = [];
 
   if (includeSweeps) {
-    for (let a = -20; a <= 30.001; a += 1) {
-      const aoa = Math.round(a);
-      const res = solveAeroStateSI(
+    const customFoilSig = customAirfoil
+      ? `${customAirfoil.cl0}:${customAirfoil.alphaZeroLift}:${customAirfoil.clMax}:${customAirfoil.cd0}:${customAirfoil.stallAngle}`
+      : 'none';
+    const customGlbSig = customGlb
+      ? `${customGlb.fileName}:${customGlb.calibration?.liftSlope ?? ''}:${customGlb.calibration?.oswaldEfficiency ?? ''}:${customGlb.calibration?.stallAngleDeg ?? ''}`
+      : 'none';
+    const sweepKey = `${modelType}|${airspeedMs.toFixed(3)}|${altitudeM.toFixed(1)}|${flaps_deg.toFixed(1)}|${customFoilSig}|${customGlbSig}`;
+
+    const cached = sweepCache.get(sweepKey);
+    if (cached) {
+      sweepCache.delete(sweepKey);
+      sweepCache.set(sweepKey, cached);
+      polarSweep = cached.polarSweep;
+      alphaSweepPts = cached.alphaSweep;
+    } else {
+      for (let a = -20; a <= 30.001; a += 1) {
+        const aoa = Math.round(a);
+        const res = solveAeroStateSI(
+          modelType,
+          aoa,
+          airspeedMs,
+          altitudeM,
+          flaps_deg,
+          customAirfoil,
+          customGlb
+        ).telemetry;
+        polarSweep.push({
+          aoa,
+          cl: res.cl,
+          cd: res.cd,
+          ld: res.ldRatio,
+        });
+      }
+
+      alphaSweepPts = computeModelAlphaSweep(
         modelType,
-        aoa,
         airspeedMs,
         altitudeM,
         flaps_deg,
         customAirfoil,
         customGlb
-      ).telemetry;
-      polarSweep.push({
-        aoa,
-        cl: res.cl,
-        cd: res.cd,
-        ld: res.ldRatio,
-      });
-    }
+      ).points;
 
-    alphaSweepPts = computeModelAlphaSweep(
-      modelType,
-      airspeedMs,
-      altitudeM,
-      flaps_deg,
-      customAirfoil,
-      customGlb
-    ).points;
+      sweepCache.set(sweepKey, { polarSweep, alphaSweep: alphaSweepPts });
+      while (sweepCache.size > MAX_SWEEP_CACHE) {
+        const oldest = sweepCache.keys().next().value;
+        if (oldest === undefined) break;
+        sweepCache.delete(oldest);
+      }
+    }
   }
 
   const benchmark = buildBenchmarkOverlayPayload(

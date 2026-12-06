@@ -705,7 +705,7 @@ export class AircraftSurfaceField {
     return c0 + (c1 - c0) * tz;
   }
 
-  public sample(bx: number, by: number, bz: number, out: SurfaceSample): boolean {
+  public sampleDist(bx: number, by: number, bz: number): number | null {
     if (
       bx < this.padMinX ||
       bx > this.padMaxX ||
@@ -714,12 +714,13 @@ export class AircraftSurfaceField {
       bz < this.padMinZ ||
       bz > this.padMaxZ
     ) {
-      return false;
+      return null;
     }
-
     const dist = this.sampleTrilinearSdf(bx, by, bz);
-    if (dist > 1e4) return false;
+    return dist > 1e4 ? null : dist;
+  }
 
+  public sampleNormalAtDist(bx: number, by: number, bz: number, dist: number, out: SurfaceSample): void {
     const epsX = this.dx * 0.7;
     const epsY = this.dy * 0.7;
     const epsZ = this.dz * 0.7;
@@ -744,6 +745,14 @@ export class AircraftSurfaceField {
     out.ny = ny;
     out.nz = nz;
     out.inside = dist <= 0.02;
+  }
+
+  public sample(bx: number, by: number, bz: number, out: SurfaceSample): boolean {
+    const dist = this.sampleDist(bx, by, bz);
+    if (dist === null) {
+      return false;
+    }
+    this.sampleNormalAtDist(bx, by, bz, dist, out);
     return true;
   }
 

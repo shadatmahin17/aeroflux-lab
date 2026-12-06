@@ -11,6 +11,10 @@ import {
   buildThreeGroupFromProceduralMesh,
   restoreOriginalGlbMaterials,
   applyWireframeShading,
+  applySharedMaterialMode,
+  createSharedHeatmapMaterial,
+  createSharedWireframeMaterial,
+  createSharedXrayMaterial,
   createAeroForceVectorsGroup,
   updateAeroForceVectors,
   disposeThreeGroupResources,
@@ -49,27 +53,7 @@ interface WindTunnelCanvasWebGLProps {
   customGlbAsset?: CustomGlbAsset | null;
   customAirfoilCoords?: [number, number][] | null;
   onFlowProfileChange?: (profile: ModelFlowProfile) => void;
-}
-
-function applyCachedXrayMaterial(root: THREE.Group): void {
-  root.traverse((child) => {
-    if ((child as THREE.Mesh).isMesh) {
-      const mesh = child as THREE.Mesh;
-      if (!mesh.userData.originalMaterial) {
-        mesh.userData.originalMaterial = mesh.material;
-      }
-      if (!mesh.userData.xrayMaterial) {
-        mesh.userData.xrayMaterial = new THREE.MeshPhysicalMaterial({
-          color: 0x38bdf8,
-          transparent: true,
-          opacity: 0.35,
-          roughness: 0.15,
-          metalness: 0.75,
-        });
-      }
-      mesh.material = mesh.userData.xrayMaterial as THREE.Material;
-    }
-  });
+  onProcessingChange?: (busy: boolean, label: string) => void;
 }
 
 interface FilamentNode {
@@ -818,6 +802,7 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
   customGlbAsset = null,
   customAirfoilCoords = null,
   onFlowProfileChange,
+  onProcessingChange,
 }) => {
   const mountRef = useRef<HTMLDivElement | null>(null);
   const rendererRef = useRef<THREE.WebGLRenderer | null>(null);
@@ -840,6 +825,8 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
   const pivSeedSignatureRef = useRef<string>('');
   const onFlowProfileChangeRef = useRef(onFlowProfileChange);
   onFlowProfileChangeRef.current = onFlowProfileChange;
+  const onProcessingChangeRef = useRef(onProcessingChange);
+  onProcessingChangeRef.current = onProcessingChange;
 
   // Model & Simulation Roots
   const aircraftGroupRef = useRef<THREE.Group | null>(null);
@@ -908,9 +895,38 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
   const [modelLoading, setModelLoading] = useState<boolean>(true);
   const [loadProgress, setLoadProgress] = useState<number>(0);
   const [loadError, setLoadError] = useState<string | null>(null);
-  const [activeShading, setActiveShading] = useState<'pbr' | 'wireframe' | 'cfdHeatmap' | 'xray'>('pbr');
+  const sharedHeatmapMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
+  const sharedWireMatRef = useRef<THREE.ShaderMaterial | null>(null);
+  const sharedXrayMatRef = useRef<THREE.ShaderMaterial | null>(null);
+  const prevShadingRef = useRef<'pbr' | 'wireframe' | 'cfdHeatmap' | 'xray'>('pbr');
   const [surfaceVersion, setSurfaceVersion] = useState<number>(0);
   const [flowMetaVersion, setFlowMetaVersion] = useState<number>(0);
+  const [isFlowUpdating, setIsFlowUpdating] = useState<boolean>(false);
+  const [isHeatmapUpdating, setIsHeatmapUpdating] = useState<boolean>(false);
+  const flowReqIdRef = useRef<number>(0);
+  const heatmapReqIdRef = useRef<number>(0);
+
+  const activeShading: 'pbr' | 'wireframe' | 'cfdHeatmap' | 'xray' =
+    params.renderShading ?? (params.show_heatmap ? 'cfdHeatmap' : 'pbr');
+
+  const processingLabel = isHeatmapUpdating
+    ? 'Computing Cp Heatmap…'
+    : isFlowUpdating
+      ? 'Updating 3D Flow Field…'
+      : !telemetrySynced
+        ? 'Solving Aerodynamics…'
+        : '';
+  const isEffectBusy = !modelLoading && !webglUnavailable && processingLabel.length > 0;
+
+  useEffect(() => {
+    onProcessingChangeRef.current?.(isEffectBusy, processingLabel);
+  }, [isEffectBusy, processingLabel]);
+
+  useEffect(() => {
+    return () => {
+      onProcessingChangeRef.current?.(false, '');
+    };
+  }, []);
 
   // Sync Audio with simulation speed & stall
   useEffect(() => {
@@ -1018,11 +1034,18 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
       scene.add(new THREE.Line(railGeo, railMat));
     }
 
-    // 7. Aircraft Root Group
+    // 7. Aircraft Root Group & Shared Shading Pool
     const aircraftGroup = new THREE.Group();
     aircraftGroup.name = 'AircraftGroup';
     scene.add(aircraftGroup);
     aircraftGroupRef.current = aircraftGroup;
+
+    const sharedHeatmapMat = createSharedHeatmapMaterial();
+    const sharedWireMat = createSharedWireframeMaterial();
+    const sharedXrayMat = createSharedXrayMaterial();
+    sharedHeatmapMatRef.current = sharedHeatmapMat;
+    sharedWireMatRef.current = sharedWireMat;
+    sharedXrayMatRef.current = sharedXrayMat;
 
     // Volumetric Supersonic Afterburner Exhaust Pool (up to 4 nozzles: F-22 twin + Concorde quad)
     const abGroup = new THREE.Group();
@@ -1218,6 +1241,23 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
         machVaporMatRef.current.uniforms.uFlowSpeed.value = shaderFlowSpd;
       }
 
+      if (sharedWireMatRef.current && sharedWireMatRef.current.uniforms.uTransition.value < 0.999) {
+        sharedWireMatRef.current.uniforms.uTransition.value = THREE.MathUtils.damp(
+          sharedWireMatRef.current.uniforms.uTransition.value,
+          1.0,
+          18,
+          dtReal
+        );
+      }
+      if (sharedXrayMatRef.current && sharedXrayMatRef.current.uniforms.uTransition.value < 0.999) {
+        sharedXrayMatRef.current.uniforms.uTransition.value = THREE.MathUtils.damp(
+          sharedXrayMatRef.current.uniforms.uTransition.value,
+          1.0,
+          18,
+          dtReal
+        );
+      }
+
       if (afterburnerGroupRef.current?.visible) {
         const tAb = simTimeRef.current;
         if (afterburnerCoreMatRef.current) {
@@ -1410,6 +1450,12 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
       abCoreMat.dispose();
       abMantleMat.dispose();
       abThroatMat.dispose();
+      sharedHeatmapMat.dispose();
+      sharedWireMat.dispose();
+      sharedXrayMat.dispose();
+      sharedHeatmapMatRef.current = null;
+      sharedWireMatRef.current = null;
+      sharedXrayMatRef.current = null;
       controls.dispose();
       renderer.dispose();
       rendererRef.current = null;
@@ -1555,50 +1601,74 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
     aircraftGroupRef.current.rotation.z = -pitchRad;
   }, [params.angle_of_attack, telemetry.isStalled]);
 
-  // Update Shading Mode (PBR, Wireframe, Server CFD Heatmap, X-Ray)
+  // Update Shading Mode (PBR, Wireframe, Server CFD Heatmap, X-Ray) with instant shared materials
   useEffect(() => {
     const root = glbRootRef.current || proceduralMeshRef.current;
     if (!root) return;
 
-    if (activeShading === 'cfdHeatmap' || params.show_heatmap) {
-      if (!telemetrySynced) return;
+    const isFreshModeSwitch = prevShadingRef.current !== activeShading;
+    prevShadingRef.current = activeShading;
+
+    if (activeShading === 'cfdHeatmap') {
+      if (!telemetrySynced && !isFreshModeSwitch) {
+        return undefined;
+      }
       const ac = new AbortController();
-      const timer = window.setTimeout(() => {
-        void applyRemoteCfdPressureHeatmap(
-          root,
-          {
-            modelType: params.modelType,
-            aoaDeg: params.angle_of_attack,
-            airspeed_kts: params.airspeed_kts,
-            mach: telemetry.mach,
-            cl: telemetry.cl,
-            cd: telemetry.cd,
-            flapsDeg: params.flaps_deg,
-            isStalled: telemetry.isStalled,
-          },
-          ac.signal
-        ).catch(() => {
+      const reqId = ++heatmapReqIdRef.current;
+      setIsHeatmapUpdating(true);
+      void applyRemoteCfdPressureHeatmap(
+        root,
+        {
+          modelType: params.modelType,
+          aoaDeg: params.angle_of_attack,
+          airspeed_kts: params.airspeed_kts,
+          mach: telemetry.mach,
+          cl: telemetry.cl,
+          cd: telemetry.cd,
+          flapsDeg: params.flaps_deg,
+          isStalled: telemetry.isStalled,
+          colorFormat: 'u8',
+        },
+        ac.signal,
+        sharedHeatmapMatRef.current ?? undefined
+      )
+        .catch(() => {
           // ignore aborted requests
+        })
+        .finally(() => {
+          if (heatmapReqIdRef.current === reqId) {
+            setIsHeatmapUpdating(false);
+          }
         });
-      }, 110);
+
       return () => {
-        window.clearTimeout(timer);
         ac.abort();
       };
     }
 
+    heatmapReqIdRef.current++;
+    setIsHeatmapUpdating(false);
+
     if (activeShading === 'wireframe') {
-      restoreOriginalGlbMaterials(root);
-      applyWireframeShading(root, true);
+      const wireMat = sharedWireMatRef.current;
+      if (wireMat) {
+        if (isFreshModeSwitch) wireMat.uniforms.uTransition.value = 0.18;
+        applyWireframeShading(root, true, wireMat);
+      } else {
+        applyWireframeShading(root, true);
+      }
     } else if (activeShading === 'xray') {
-      applyCachedXrayMaterial(root);
+      const xrayMat = sharedXrayMatRef.current;
+      if (xrayMat) {
+        if (isFreshModeSwitch) xrayMat.uniforms.uTransition.value = 0.18;
+        applySharedMaterialMode(root, xrayMat);
+      }
     } else {
       restoreOriginalGlbMaterials(root);
-      applyWireframeShading(root, false);
     }
   }, [
     activeShading,
-    params.show_heatmap,
+    telemetrySynced,
     params.modelType,
     params.angle_of_attack,
     params.airspeed_kts,
@@ -1607,7 +1677,6 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
     telemetry.cl,
     telemetry.cd,
     telemetry.isStalled,
-    telemetrySynced,
     surfaceVersion,
   ]);
 
@@ -2082,173 +2151,172 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
     const curFf = flowFieldRef.current;
     const needsStreamlinesBake =
       params.show_streamlines && (!curFf || curFf.meta.streamlines.length === 0);
-    const needsQuiverBake =
-      params.show_quiver && (!curFf || curFf.meta.quiverVectors.length === 0);
 
     if (
       curFf &&
       lastFlowPhysicsKeyRef.current === physicsKey &&
-      !needsStreamlinesBake &&
-      !needsQuiverBake
+      !needsStreamlinesBake
     ) {
       return;
     }
 
     const ac = new AbortController();
-    const delayMs = curFf ? 110 : 0;
+    const reqId = ++flowReqIdRef.current;
+    setIsFlowUpdating(true);
 
-    const timer = window.setTimeout(() => {
-      void fetchFlowField3D(
-        {
-          modelType: params.modelType,
-          aoaDeg: params.angle_of_attack,
-          airspeed_kts: params.airspeed_kts,
-          mach: telemetry.mach,
-          altitude_ft: params.altitude_ft,
-          flapsDeg: params.flaps_deg,
-          viscosity: params.viscosity,
-          isStalled: telemetry.isStalled,
-          cl: telemetry.cl,
-          cd: telemetry.cd,
-          timeSec: 0,
-          rakeSpread: params.rake_spread ?? 1.0,
-          layerGap: params.layer_gap ?? 1.1,
-          streamlineResolution: params.streamline_resolution ?? 1.0,
-          streamlineCount: params.streamline_count,
-          smokeDensity: params.smoke_density,
-          includeStreamlines: params.show_streamlines,
-          includeQuiver: params.show_quiver,
-          unifiedRake: false,
-          geometryHash:
-            params.modelType === 'custom_glb' ? customGlbAsset?.geometryHash ?? null : null,
-          flipNose: Boolean(params.customGlbFlipNose),
-          yawDeg: params.customGlbYawDeg ?? 0,
-          customAirfoilCoords:
-            params.modelType === 'custom_airfoil' ? customAirfoilCoords : null,
-          calibration:
-            params.modelType === 'custom_glb' ? customGlbAsset?.calibration ?? null : null,
-        },
-        ac.signal
-      )
-        .then((res) => {
-          if (ac.signal.aborted) return;
-          lastFlowPhysicsKeyRef.current = physicsKey;
-          flowFieldRef.current = res;
-          smokeUnsteadyRef.current = res.meta.isUnsteady;
-          onFlowProfileChangeRef.current?.(res.meta.flowProfile);
-          setFlowMetaVersion((v) => v + 1);
+    void fetchFlowField3D(
+      {
+        modelType: params.modelType,
+        aoaDeg: params.angle_of_attack,
+        airspeed_kts: params.airspeed_kts,
+        mach: telemetry.mach,
+        altitude_ft: params.altitude_ft,
+        flapsDeg: params.flaps_deg,
+        viscosity: params.viscosity,
+        isStalled: telemetry.isStalled,
+        cl: telemetry.cl,
+        cd: telemetry.cd,
+        timeSec: 0,
+        rakeSpread: params.rake_spread ?? 1.0,
+        layerGap: params.layer_gap ?? 1.1,
+        streamlineResolution: params.streamline_resolution ?? 1.0,
+        streamlineCount: params.streamline_count,
+        smokeDensity: params.smoke_density,
+        includeStreamlines: params.show_streamlines,
+        includeQuiver: true,
+        unifiedRake: false,
+        geometryHash:
+          params.modelType === 'custom_glb' ? customGlbAsset?.geometryHash ?? null : null,
+        flipNose: Boolean(params.customGlbFlipNose),
+        yawDeg: params.customGlbYawDeg ?? 0,
+        customAirfoilCoords:
+          params.modelType === 'custom_airfoil' ? customAirfoilCoords : null,
+        calibration:
+          params.modelType === 'custom_glb' ? customGlbAsset?.calibration ?? null : null,
+      },
+      ac.signal
+    )
+      .then((res) => {
+        if (ac.signal.aborted) return;
+        lastFlowPhysicsKeyRef.current = physicsKey;
+        flowFieldRef.current = res;
+        smokeUnsteadyRef.current = res.meta.isUnsteady;
+        onFlowProfileChangeRef.current?.(res.meta.flowProfile);
+        setFlowMetaVersion((v) => v + 1);
 
-          // 1. Pack Streamlines returned by server into GPU ribbon buffer
-          if (paramsRef.current.show_streamlines && smokeRibbonMeshRef.current) {
-            const filaments: UnsteadyFilamentState[] = [];
-            for (const s of res.meta.streamlines) {
-              if (!s.points || s.points.length < 2) continue;
-              const p0 = s.points[0];
-              filaments.push({
-                seed: { x: p0.x, y: p0.y, z: p0.z, role: s.role },
-                nodes: s.points.slice(0, MAX_NODES_PER_FILAMENT).map((pt) => ({
-                  x: pt.x,
-                  y: pt.y,
-                  z: pt.z,
-                  speed: pt.speed,
-                  cp: pt.pressureCoeffClamped,
-                  vorticity: pt.vorticity,
-                  isSeparated: pt.isSeparated,
-                })),
-              });
-            }
-            smokeFilamentsRef.current = filaments;
-            packSmokeFilamentsToMesh(
-              smokeRibbonMeshRef.current,
-              filaments,
-              paramsRef.current.viscosity,
-              paramsRef.current.smoke_density
-            );
-            smokeRibbonMeshRef.current.visible = true;
-          }
-
-          // 2. Build 3D Quiver Arrows from server vectors
-          const qGroup = quiverGroupRef.current;
-          if (qGroup) {
-            qGroup.traverse((obj) => {
-              if ((obj as THREE.LineSegments).isLineSegments) {
-                (obj as THREE.LineSegments).geometry.dispose();
-                const m = (obj as THREE.LineSegments).material;
-                if (Array.isArray(m)) m.forEach((x) => x.dispose());
-                else m.dispose();
-              }
+        // 1. Pack Streamlines returned by server into GPU ribbon buffer
+        if (paramsRef.current.show_streamlines && smokeRibbonMeshRef.current) {
+          const filaments: UnsteadyFilamentState[] = [];
+          for (const s of res.meta.streamlines) {
+            if (!s.points || s.points.length < 2) continue;
+            const p0 = s.points[0];
+            filaments.push({
+              seed: { x: p0.x, y: p0.y, z: p0.z, role: s.role },
+              nodes: s.points.slice(0, MAX_NODES_PER_FILAMENT).map((pt) => ({
+                x: pt.x,
+                y: pt.y,
+                z: pt.z,
+                speed: pt.speed,
+                cp: pt.pressureCoeffClamped,
+                vorticity: pt.vorticity,
+                isSeparated: pt.isSeparated,
+              })),
             });
-            qGroup.clear();
           }
-          if (paramsRef.current.show_quiver && qGroup && res.meta.quiverVectors.length > 0) {
-            const positions: number[] = [];
-            const colors: number[] = [];
-            const tmpSample: GridSampleOut = {
-              u: 1,
-              v: 0,
-              w: 0,
-              speed: 1,
-              pressureCoeffClamped: 0,
-              vorticity: 0,
-              isSeparated: false,
-              sdfDist: 10,
-            };
-            for (const qv of res.meta.quiverVectors) {
-              const s = qv.speed || 1;
-              const len = Math.min(1.6, 0.45 + s * 0.42);
-              const nx = (qv.u / s) * len;
-              const ny = (qv.v / s) * len;
-              const nz = (qv.w / s) * len;
-              positions.push(qv.x, qv.y, qv.z, qv.x + nx, qv.y + ny, qv.z + nz);
+          smokeFilamentsRef.current = filaments;
+          packSmokeFilamentsToMesh(
+            smokeRibbonMeshRef.current,
+            filaments,
+            paramsRef.current.viscosity,
+            paramsRef.current.smoke_density
+          );
+          smokeRibbonMeshRef.current.visible = true;
+        }
 
-              sampleEulerianGrid(res.grid, qv.x, qv.y, qv.z, tmpSample);
-              let r = 0.22;
-              let gCol = 0.74;
-              let b = 0.97;
-              if (tmpSample.isSeparated) {
-                r = 0.94;
-                gCol = 0.27;
-                b = 0.27;
-              } else if (tmpSample.pressureCoeffClamped < -0.5) {
-                r = 0.14;
-                gCol = 0.68;
-                b = 0.98;
-              } else if (tmpSample.pressureCoeffClamped > 0.2) {
-                r = 0.96;
-                gCol = 0.72;
-                b = 0.16;
-              } else {
-                r = 0.2;
-                gCol = 0.83;
-                b = 0.6;
-              }
-              colors.push(r * 0.4, gCol * 0.4, b * 0.4, r, gCol, b);
+        // 2. Build 3D Quiver Arrows from server vectors (prebuild for 0ms toggle)
+        const qGroup = quiverGroupRef.current;
+        if (qGroup) {
+          qGroup.traverse((obj) => {
+            if ((obj as THREE.LineSegments).isLineSegments) {
+              (obj as THREE.LineSegments).geometry.dispose();
+              const m = (obj as THREE.LineSegments).material;
+              if (Array.isArray(m)) m.forEach((x) => x.dispose());
+              else m.dispose();
             }
-            const geo = new THREE.BufferGeometry();
-            geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
-            geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
-            const mat = new THREE.LineBasicMaterial({
-              vertexColors: true,
-              transparent: true,
-              opacity: 0.75,
-            });
-            qGroup.add(new THREE.LineSegments(geo, mat));
-            qGroup.visible = true;
+          });
+          qGroup.clear();
+        }
+        if (qGroup && res.meta.quiverVectors.length > 0) {
+          const positions: number[] = [];
+          const colors: number[] = [];
+          const tmpSample: GridSampleOut = {
+            u: 1,
+            v: 0,
+            w: 0,
+            speed: 1,
+            pressureCoeffClamped: 0,
+            vorticity: 0,
+            isSeparated: false,
+            sdfDist: 10,
+          };
+          for (const qv of res.meta.quiverVectors) {
+            const s = qv.speed || 1;
+            const len = Math.min(1.6, 0.45 + s * 0.42);
+            const nx = (qv.u / s) * len;
+            const ny = (qv.v / s) * len;
+            const nz = (qv.w / s) * len;
+            positions.push(qv.x, qv.y, qv.z, qv.x + nx, qv.y + ny, qv.z + nz);
+
+            sampleEulerianGrid(res.grid, qv.x, qv.y, qv.z, tmpSample);
+            let r = 0.22;
+            let gCol = 0.74;
+            let b = 0.97;
+            if (tmpSample.isSeparated) {
+              r = 0.94;
+              gCol = 0.27;
+              b = 0.27;
+            } else if (tmpSample.pressureCoeffClamped < -0.5) {
+              r = 0.14;
+              gCol = 0.68;
+              b = 0.98;
+            } else if (tmpSample.pressureCoeffClamped > 0.2) {
+              r = 0.96;
+              gCol = 0.72;
+              b = 0.16;
+            } else {
+              r = 0.2;
+              gCol = 0.83;
+              b = 0.6;
+            }
+            colors.push(r * 0.4, gCol * 0.4, b * 0.4, r, gCol, b);
           }
-        })
-        .catch(() => {
-          // ignore aborted requests
-        });
-    }, delayMs);
+          const geo = new THREE.BufferGeometry();
+          geo.setAttribute('position', new THREE.Float32BufferAttribute(positions, 3));
+          geo.setAttribute('color', new THREE.Float32BufferAttribute(colors, 3));
+          const mat = new THREE.LineBasicMaterial({
+            vertexColors: true,
+            transparent: true,
+            opacity: 0.75,
+          });
+          qGroup.add(new THREE.LineSegments(geo, mat));
+          qGroup.visible = paramsRef.current.show_quiver;
+        }
+      })
+      .catch(() => {
+        // ignore aborted requests
+      })
+      .finally(() => {
+        if (flowReqIdRef.current === reqId) {
+          setIsFlowUpdating(false);
+        }
+      });
 
     return () => {
-      window.clearTimeout(timer);
       ac.abort();
     };
   }, [
     telemetrySynced,
     params.show_streamlines,
-    params.show_quiver,
     params.modelType,
     params.angle_of_attack,
     params.airspeed_kts,
@@ -2360,6 +2428,17 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
               {currentMeta ? `${currentMeta.fileSizeLabel} · ${currentMeta.meshCountLabel}` : 'Building vertex flow field'}
             </span>
           </div>
+        </div>
+      )}
+
+      {isEffectBusy && (
+        <div
+          role="status"
+          aria-live="polite"
+          className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#151A1E]/95 border border-[#38BDF8]/50 shadow-lg text-xs font-mono text-sky-200 whitespace-nowrap"
+        >
+          <span className="w-3.5 h-3.5 rounded-full border-2 border-slate-600 border-t-[#38BDF8] animate-spin shrink-0" />
+          <span>{processingLabel}</span>
         </div>
       )}
 
@@ -2512,18 +2591,17 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
             ).map((s) => (
               <button
                 key={s.id}
-                onClick={() => {
-                  setActiveShading(s.id);
-                  if (s.id === 'cfdHeatmap') onParamChange('show_heatmap', true);
-                  else if (s.id === 'pbr') onParamChange('show_heatmap', false);
-                }}
-                className={`px-1.5 sm:px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 ${
+                onClick={() => onParamChange('renderShading', s.id)}
+                className={`px-1.5 sm:px-2.5 py-1 rounded-md text-[10px] sm:text-xs font-medium transition-colors whitespace-nowrap shrink-0 cursor-pointer flex items-center gap-1.5 ${
                   activeShading === s.id
                     ? 'bg-[#1769AA] text-white'
                     : 'text-slate-300 hover:text-white hover:bg-slate-800/70'
                 }`}
               >
-                {s.label}
+                {s.id === 'cfdHeatmap' && isHeatmapUpdating && (
+                  <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-white/40 border-t-white animate-spin shrink-0" />
+                )}
+                <span>{s.label}</span>
               </button>
             ))}
           </div>
@@ -2531,7 +2609,7 @@ export const WindTunnelCanvasWebGL: React.FC<WindTunnelCanvasWebGLProps> = ({
       </div>
 
       {/* CFD Pressure Heatmap Legend Overlay */}
-      {(activeShading === 'cfdHeatmap' || params.show_heatmap) && (
+      {activeShading === 'cfdHeatmap' && (
         <div className="absolute top-14 right-3 pointer-events-none z-10 bg-[#151A1E]/95 px-3 py-2 rounded-lg border border-slate-700/80 flex flex-col gap-1 text-[10px] font-mono">
           <span className="text-slate-200 font-semibold tracking-wider">Cp PRESSURE COEFFICIENT</span>
           <div className="w-32 h-2 rounded-full bg-gradient-to-r from-blue-600 via-cyan-400 via-emerald-400 via-amber-400 to-red-600 border border-slate-700" />

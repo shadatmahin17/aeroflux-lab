@@ -58,6 +58,8 @@ interface ControlsDeckProps {
   onResetCustomGlbToDefault?: () => void;
   onRefitFlowDomain?: () => void;
   flowProfile?: ModelFlowProfile | null;
+  isProcessingEffect?: boolean;
+  processingEffectLabel?: string;
 }
 
 export const ControlsDeck: React.FC<ControlsDeckProps> = ({
@@ -80,6 +82,8 @@ export const ControlsDeck: React.FC<ControlsDeckProps> = ({
   onResetCustomGlbToDefault,
   onRefitFlowDomain,
   flowProfile = null,
+  isProcessingEffect = false,
+  processingEffectLabel,
 }) => {
   const currentModel = AIRCRAFT_MODELS[params.modelType];
   const [isAutoSweeping, setIsAutoSweeping] = useState(false);
@@ -693,13 +697,24 @@ export const ControlsDeck: React.FC<ControlsDeckProps> = ({
       {/* 3. Visualization Toggles & Fluid Tuning */}
       <div className="antigravity-glass p-3 sm:p-4 rounded-xl flex flex-col gap-3">
         <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2.5 min-w-0">
+          <div className="flex items-center gap-2 min-w-0">
             <div className="w-7 h-7 rounded-[9px] bg-gradient-to-br from-[#1769AA]/16 via-[#1769AA]/10 to-[#0EA5E9]/18 ring-1 ring-[#1769AA]/20 shadow-[inset_0_1px_0_rgba(255,255,255,0.75)] flex items-center justify-center text-[#1769AA] shrink-0">
               <StackSimple weight="duotone" className="w-4 h-4" />
             </div>
             <span className="text-xs font-bold uppercase tracking-wider text-[#161A1D] font-sans truncate">
               Flow Overlays
             </span>
+            {isProcessingEffect && (
+              <span
+                role="status"
+                aria-live="polite"
+                title={processingEffectLabel || 'Applying effect…'}
+                className="inline-flex items-center gap-1 px-1.5 py-0.5 rounded-md bg-[var(--accent-light)] border border-[#1769AA]/25 text-[10px] font-mono font-semibold text-[#1769AA] shrink-0"
+              >
+                <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-[#1769AA]/30 border-t-[#1769AA] animate-spin shrink-0" />
+                <span className="hidden sm:inline">Updating</span>
+              </span>
+            )}
           </div>
 
           <div className="inline-flex items-center gap-1 shrink-0">

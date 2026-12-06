@@ -11,6 +11,10 @@ import {
   applyRemoteCfdPressureHeatmap,
   restoreOriginalGlbMaterials,
   applyWireframeShading,
+  applySharedMaterialMode,
+  createSharedHeatmapMaterial,
+  createSharedWireframeMaterial,
+  createSharedXrayMaterial,
   createAeroForceVectorsGroup,
   updateAeroForceVectors,
 } from '../utils/aircraftGlbModels';
@@ -77,6 +81,10 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
   const forceVectorsRef = useRef<THREE.Group | null>(null);
   const animFrameIdRef = useRef<number | null>(null);
   const lightsGroupRef = useRef<THREE.Group | null>(null);
+  const sharedHeatmapMatRef = useRef<THREE.MeshStandardMaterial | null>(null);
+  const sharedWireMatRef = useRef<THREE.ShaderMaterial | null>(null);
+  const sharedXrayMatRef = useRef<THREE.ShaderMaterial | null>(null);
+  const prevShadingRef = useRef<'pbr' | 'cfdHeatmap' | 'wireframe' | 'xray'>('pbr');
   const fallbackCanvasRef = useRef<HTMLCanvasElement | null>(null);
   const fallbackCamRef = useRef({ theta: 0.78, phi: 0.35, distance: 16 });
   const fallbackDragRef = useRef({ dragging: false, lastX: 0, lastY: 0 });
@@ -91,6 +99,8 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
   // Loading state
   const [loadingProgress, setLoadingProgress] = useState<number>(0);
   const [isLoading, setIsLoading] = useState<boolean>(true);
+  const [isHeatmapUpdating, setIsHeatmapUpdating] = useState<boolean>(false);
+  const heatmapReqIdRef = useRef<number>(0);
   const [loadError, setLoadError] = useState<string | null>(null);
   const [webglUnavailable, setWebglUnavailable] = useState<boolean>(false);
 
@@ -221,17 +231,45 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
     gridHelper.position.y = -3.8;
     scene.add(gridHelper);
 
-    // 7. Force Vectors Group
+    // 7. Force Vectors Group & Shared Shading Pool
     const forceGroup = createAeroForceVectorsGroup();
     scene.add(forceGroup);
     forceVectorsRef.current = forceGroup;
 
+    const sharedHeatmapMat = createSharedHeatmapMaterial();
+    const sharedWireMat = createSharedWireframeMaterial();
+    const sharedXrayMat = createSharedXrayMaterial();
+    sharedHeatmapMatRef.current = sharedHeatmapMat;
+    sharedWireMatRef.current = sharedWireMat;
+    sharedXrayMatRef.current = sharedXrayMat;
+
     // 8. Animation Loop
+    let lastPerf = performance.now();
     const animate = () => {
       animFrameIdRef.current = requestAnimationFrame(animate);
+      const now = performance.now();
+      const dtReal = Math.min(0.05, Math.max(0.001, (now - lastPerf) * 0.001));
+      lastPerf = now;
 
       if (isAutoSpinRef.current && modelRootRef.current) {
         modelRootRef.current.rotation.y += 0.005;
+      }
+
+      if (sharedWireMat.uniforms.uTransition.value < 0.999) {
+        sharedWireMat.uniforms.uTransition.value = THREE.MathUtils.damp(
+          sharedWireMat.uniforms.uTransition.value,
+          1.0,
+          18,
+          dtReal
+        );
+      }
+      if (sharedXrayMat.uniforms.uTransition.value < 0.999) {
+        sharedXrayMat.uniforms.uTransition.value = THREE.MathUtils.damp(
+          sharedXrayMat.uniforms.uTransition.value,
+          1.0,
+          18,
+          dtReal
+        );
       }
 
       controls.update();
@@ -255,6 +293,12 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
       window.removeEventListener('resize', handleResize);
       renderer.domElement.removeEventListener('webglcontextlost', handleContextLost, false);
       if (animFrameIdRef.current) cancelAnimationFrame(animFrameIdRef.current);
+      sharedHeatmapMat.dispose();
+      sharedWireMat.dispose();
+      sharedXrayMat.dispose();
+      sharedHeatmapMatRef.current = null;
+      sharedWireMatRef.current = null;
+      sharedXrayMatRef.current = null;
       controls.dispose();
       renderer.dispose();
       rendererRef.current = null;
@@ -441,10 +485,25 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
         } else {
           let color = face.baseColor || '#38bdf8';
           if (shadingMode === 'cfdHeatmap') {
-            if (isStalled) color = '#ef4444';
-            else if (norm.x < -0.25) color = '#f97316';
-            else if (norm.y > 0.1) color = '#00f0ff';
-            else color = '#10b981';
+            const clEst = isStalled ? 0.65 : Math.sin(pitchRad + 0.06) * 4.2;
+            const chordFrac = face.chordFraction ?? 0.35;
+            let cp = 0.0;
+            if (norm.x < -0.22) {
+              cp = 0.3 + Math.min(0.7, Math.pow(-norm.x, 1.35) * 0.7);
+            } else if (isStalled && norm.y > 0.06 && chordFrac > 0.25) {
+              cp = -0.35;
+            } else if (norm.y > 0.06) {
+              cp = -Math.max(0.25, Math.abs(clEst)) * (1.2 / Math.sqrt(Math.max(0.08, chordFrac))) * (0.4 + 0.6 * norm.y);
+            } else if (norm.y < -0.06) {
+              cp = Math.max(0.05, clEst * 0.35 * (-norm.y));
+            }
+            const t = Math.max(0, Math.min(1, (cp - (-2.5)) / 3.5));
+            color =
+              t < 0.25 ? '#2563eb'
+              : t < 0.5 ? '#22d3ee'
+              : t < 0.7 ? '#34d399'
+              : t < 0.85 ? '#fbbf24'
+              : '#dc2626';
           }
           const light = Math.max(0.35, 0.45 + 0.55 * Math.max(0, norm.y * 0.85 - norm.x * 0.3));
           ctx.fillStyle = color;
@@ -495,8 +554,9 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
     const scene = sceneRef.current;
     let cancelled = false;
 
-    // Clear old model
+    // Clear old model cleanly in original PBR state
     if (modelRootRef.current) {
+      restoreOriginalGlbMaterials(modelRootRef.current);
       scene.remove(modelRootRef.current);
       modelRootRef.current = null;
     }
@@ -527,12 +587,6 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
         });
         setMeshCount(mCount);
         setVertexCount(vCount);
-
-        // Apply active non-heatmap shading immediately; heatmap is handled by effect
-        if (shadingMode === 'wireframe') {
-          applyWireframeShading(root, true);
-        }
-
         setIsLoading(false);
       })
       .catch((err) => {
@@ -562,13 +616,18 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
     }
   }, [inspectorAoA, isStalled, showForceVectors, isLoading]);
 
-  // Update Shading Mode & Remote CFD Surface Heatmap
+  // Update Shading Mode & Remote CFD Surface Heatmap using shared pooled materials
   useEffect(() => {
     const root = modelRootRef.current;
     if (!root || isLoading) return;
 
+    const isFreshModeSwitch = prevShadingRef.current !== shadingMode;
+    prevShadingRef.current = shadingMode;
+
     if (shadingMode === 'cfdHeatmap') {
       const controller = new AbortController();
+      const reqId = ++heatmapReqIdRef.current;
+      setIsHeatmapUpdating(true);
       const aoaRad = (inspectorAoA * Math.PI) / 180;
       const clEst = isStalled ? 0.6 : Math.sin(aoaRad) * 4.0;
       void applyRemoteCfdPressureHeatmap(
@@ -581,32 +640,46 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
           cl: clEst,
           cd: 0.04,
           isStalled,
+          colorFormat: 'u8',
         },
-        controller.signal
-      ).catch((err: unknown) => {
-        if ((err as Error)?.name !== 'AbortError') {
-          console.error('Inspector heatmap error:', err);
-        }
-      });
-      return () => controller.abort();
-    } else if (shadingMode === 'wireframe') {
-      restoreOriginalGlbMaterials(root);
-      applyWireframeShading(root, true);
+        controller.signal,
+        sharedHeatmapMatRef.current ?? undefined
+      )
+        .catch((err: unknown) => {
+          if ((err as Error)?.name !== 'AbortError') {
+            console.error('Inspector heatmap error:', err);
+          }
+        })
+        .finally(() => {
+          if (heatmapReqIdRef.current === reqId) {
+            setIsHeatmapUpdating(false);
+          }
+        });
+
+      return () => {
+        controller.abort();
+      };
+    }
+
+    heatmapReqIdRef.current++;
+    setIsHeatmapUpdating(false);
+
+    if (shadingMode === 'wireframe') {
+      const wireMat = sharedWireMatRef.current;
+      if (wireMat) {
+        if (isFreshModeSwitch) wireMat.uniforms.uTransition.value = 0.18;
+        applyWireframeShading(root, true, wireMat);
+      } else {
+        applyWireframeShading(root, true);
+      }
     } else if (shadingMode === 'xray') {
-      root.traverse((child) => {
-        if ((child as THREE.Mesh).isMesh) {
-          (child as THREE.Mesh).material = new THREE.MeshPhysicalMaterial({
-            color: 0x00f0ff,
-            transparent: true,
-            opacity: 0.35,
-            roughness: 0.1,
-            metalness: 0.8,
-          });
-        }
-      });
+      const xrayMat = sharedXrayMatRef.current;
+      if (xrayMat) {
+        if (isFreshModeSwitch) xrayMat.uniforms.uTransition.value = 0.18;
+        applySharedMaterialMode(root, xrayMat);
+      }
     } else {
       restoreOriginalGlbMaterials(root);
-      applyWireframeShading(root, false);
     }
   }, [shadingMode, inspectorAoA, isStalled, selectedModel, isLoading]);
 
@@ -816,6 +889,17 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
               </div>
             )}
 
+            {isHeatmapUpdating && !isLoading && !webglUnavailable && (
+              <div
+                role="status"
+                aria-live="polite"
+                className="absolute top-3 left-1/2 -translate-x-1/2 z-20 pointer-events-none flex items-center gap-2 px-3 py-1.5 rounded-lg bg-[#151A1E]/95 border border-[#38BDF8]/50 shadow-lg text-xs font-mono text-sky-200 whitespace-nowrap"
+              >
+                <span className="w-3.5 h-3.5 rounded-full border-2 border-slate-600 border-t-[#38BDF8] animate-spin shrink-0" />
+                <span>Computing Cp Heatmap…</span>
+              </div>
+            )}
+
             {loadError && (
               <div className="absolute inset-0 flex flex-col items-center justify-center bg-[#0D1114]/95 gap-3 z-10 text-center p-6">
                 <span className="text-red-400 font-semibold">{loadError}</span>
@@ -876,13 +960,18 @@ export const ModelViewerModal: React.FC<ModelViewerModalProps> = ({
                   <button
                     key={s.id}
                     onClick={() => setShadingMode(s.id)}
-                    className={`p-2 rounded-lg text-left flex flex-col transition-colors border ${
+                    className={`p-2 rounded-lg text-left flex flex-col transition-colors border cursor-pointer ${
                       shadingMode === s.id
                         ? 'bg-[var(--accent-light)] border-[#1769AA] text-[#1769AA]'
                         : 'bg-[var(--bg)] border-[var(--border)] text-[#5C6670] hover:text-[#161A1D]'
                     }`}
                   >
-                    <span className="text-xs font-bold">{s.label}</span>
+                    <span className="text-xs font-bold flex items-center gap-1.5">
+                      <span>{s.label}</span>
+                      {s.id === 'cfdHeatmap' && isHeatmapUpdating && (
+                        <span className="w-2.5 h-2.5 rounded-full border-[1.5px] border-[#1769AA]/30 border-t-[#1769AA] animate-spin shrink-0" />
+                      )}
+                    </span>
                     <span className="text-[10px] text-[#5C6670]">{s.desc}</span>
                   </button>
                 ))}

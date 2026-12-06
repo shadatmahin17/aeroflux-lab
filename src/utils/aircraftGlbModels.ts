@@ -2,7 +2,7 @@ import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
 import { MeshoptDecoder } from 'three/examples/jsm/libs/meshopt_decoder.module.js';
 import { AircraftModelType } from '../types/aerodynamics';
-import { computeSurfaceHeatmapRemote } from '../services/cfd3dClient';
+import { computeSurfaceHeatmapRemoteFast } from '../services/cfd3dClient';
 import type { ProceduralMeshResponse, SurfaceHeatmapMeta } from '../shared/cfdContracts';
 
 export interface GlbModelMetadata {
@@ -82,6 +82,109 @@ const _normSize = new THREE.Vector3();
 const _hmNormalMatrix = new THREE.Matrix3();
 const _hmPosTmp = new THREE.Vector3();
 const _hmWorldNormal = new THREE.Vector3();
+const _hmRootInv = new THREE.Matrix4();
+const _hmRelMat = new THREE.Matrix4();
+
+interface HeatmapRootCache {
+  meshKey: string;
+  totalVerts: number;
+  meshEntries: Array<{ mesh: THREE.Mesh; count: number; offset: number }>;
+  allPositions: Float32Array;
+  allNormals: Float32Array;
+  lastResultKey: string | null;
+  hasComputedColors: boolean;
+}
+
+const heatmapRootCache = new WeakMap<THREE.Group, HeatmapRootCache>();
+let heatmapRootSeq = 1;
+const heatmapRootIdMap = new WeakMap<THREE.Group, number>();
+
+export function createSharedHeatmapMaterial(): THREE.MeshStandardMaterial {
+  const mat = new THREE.MeshStandardMaterial({
+    vertexColors: true,
+    roughness: 0.34,
+    metalness: 0.14,
+    side: THREE.DoubleSide,
+  });
+  mat.userData.isSharedPoolMaterial = true;
+  return mat;
+}
+
+export function createSharedWireframeMaterial(): THREE.ShaderMaterial {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTransition: { value: 1.0 },
+    },
+    vertexShader: `
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vViewPos = -mvPos.xyz;
+        vNormalView = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTransition;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vec3 N = normalize(vNormalView);
+        vec3 V = normalize(vViewPos);
+        float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+        float facing = gl_FrontFacing ? (0.48 + 0.52 * (1.0 - ndotv * 0.45)) : 0.18;
+        vec3 col = mix(vec3(0.08, 0.52, 0.85), vec3(0.35, 0.84, 1.0), facing);
+        gl_FragColor = vec4(col, facing * 0.85 * uTransition);
+      }
+    `,
+    wireframe: true,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  mat.userData.isSharedPoolMaterial = true;
+  return mat;
+}
+
+export function createSharedXrayMaterial(): THREE.ShaderMaterial {
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTransition: { value: 1.0 },
+    },
+    vertexShader: `
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
+        vViewPos = -mvPos.xyz;
+        vNormalView = normalize(normalMatrix * normal);
+        gl_Position = projectionMatrix * mvPos;
+      }
+    `,
+    fragmentShader: `
+      uniform float uTransition;
+      varying vec3 vNormalView;
+      varying vec3 vViewPos;
+      void main() {
+        vec3 N = normalize(vNormalView);
+        vec3 V = normalize(vViewPos);
+        float ndotv = clamp(abs(dot(N, V)), 0.0, 1.0);
+        float fresnel = pow(1.0 - ndotv, 2.15);
+        vec3 deepBody = vec3(0.03, 0.28, 0.52);
+        vec3 rimGlow = vec3(0.45, 0.88, 1.0);
+        vec3 col = mix(deepBody, rimGlow, clamp(fresnel * 1.25, 0.0, 1.0));
+        float alpha = (0.045 + 0.54 * fresnel) * uTransition;
+        gl_FragColor = vec4(col, clamp(alpha, 0.0, 0.68));
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    side: THREE.DoubleSide,
+  });
+  mat.userData.isSharedPoolMaterial = true;
+  return mat;
+}
 
 export interface NormalizedTunnelBounds {
   size: THREE.Vector3;
@@ -265,7 +368,7 @@ export function disposeThreeGroupResources(
   const { disposeGeometries = false, disposeMaterials = true, disposeTextures = false } = options;
 
   const disposeMat = (mat: THREE.Material | null | undefined) => {
-    if (!mat) return;
+    if (!mat || mat.userData?.isSharedPoolMaterial) return;
     if (disposeTextures) {
       const std = mat as THREE.MeshStandardMaterial;
       std.map?.dispose();
@@ -298,6 +401,10 @@ export function disposeThreeGroupResources(
       if (mesh.userData.heatmapMaterial) {
         disposeMat(mesh.userData.heatmapMaterial as THREE.Material);
         mesh.userData.heatmapMaterial = undefined;
+      }
+      if (mesh.userData.wireframeMaterial) {
+        disposeMat(mesh.userData.wireframeMaterial as THREE.Material);
+        mesh.userData.wireframeMaterial = undefined;
       }
       if (mesh.userData.xrayMaterial) {
         disposeMat(mesh.userData.xrayMaterial as THREE.Material);
@@ -396,16 +503,15 @@ export function loadGlbAircraftModel(
   });
 }
 
-/**
- * Computes CFD Pressure Heatmap vertex colors via server-side `/api/cfd/3d/surface-heatmap`
- * using binary AFHM/AFHC TypedArray buffers and applies them to the Three.js meshes.
- */
-export async function applyRemoteCfdPressureHeatmap(
+function getOrBuildHeatmapRootCache(
   root: THREE.Group,
-  metaWithoutVerts: Omit<SurfaceHeatmapMeta, 'vertexCount'>,
-  signal?: AbortSignal
-): Promise<void> {
+  modelType: string
+): HeatmapRootCache {
+  const existing = heatmapRootCache.get(root);
+  if (existing) return existing;
+
   root.updateMatrixWorld(true);
+  _hmRootInv.copy(root.matrixWorld).invert();
 
   const meshEntries: Array<{ mesh: THREE.Mesh; count: number; offset: number }> = [];
   let totalVerts = 0;
@@ -415,11 +521,15 @@ export async function applyRemoteCfdPressureHeatmap(
     const mesh = child as THREE.Mesh;
     const pos = mesh.geometry?.attributes?.position;
     if (!pos || pos.count === 0) return;
+    if (!mesh.userData.originalMaterial) {
+      mesh.userData.originalMaterial = mesh.material;
+    }
+    if (!mesh.userData.originalColorAttr && mesh.geometry.attributes.color) {
+      mesh.userData.originalColorAttr = mesh.geometry.attributes.color;
+    }
     meshEntries.push({ mesh, count: pos.count, offset: totalVerts });
     totalVerts += pos.count;
   });
-
-  if (totalVerts === 0 || signal?.aborted) return;
 
   const allPositions = new Float32Array(totalVerts * 3);
   const allNormals = new Float32Array(totalVerts * 3);
@@ -428,7 +538,9 @@ export async function applyRemoteCfdPressureHeatmap(
     const geo = mesh.geometry;
     const posAttr = geo.attributes.position;
     const normAttr = geo.attributes.normal;
-    _hmNormalMatrix.getNormalMatrix(mesh.matrixWorld);
+    // Extract in root-local body space (independent of aircraftGroup AoA rotation)
+    _hmRelMat.multiplyMatrices(_hmRootInv, mesh.matrixWorld);
+    _hmNormalMatrix.getNormalMatrix(_hmRelMat);
     const m = _hmNormalMatrix.elements;
     const m00 = m[0], m01 = m[3], m02 = m[6];
     const m10 = m[1], m11 = m[4], m12 = m[7];
@@ -438,7 +550,7 @@ export async function applyRemoteCfdPressureHeatmap(
       const dst = (offset + i) * 3;
       _hmPosTmp
         .set(posAttr.getX(i), posAttr.getY(i), posAttr.getZ(i))
-        .applyMatrix4(mesh.matrixWorld);
+        .applyMatrix4(_hmRelMat);
       allPositions[dst] = _hmPosTmp.x;
       allPositions[dst + 1] = _hmPosTmp.y;
       allPositions[dst + 2] = _hmPosTmp.z;
@@ -464,37 +576,134 @@ export async function applyRemoteCfdPressureHeatmap(
     }
   }
 
-  const colors = await computeSurfaceHeatmapRemote(
-    { ...metaWithoutVerts, vertexCount: totalVerts },
+  let seq = heatmapRootIdMap.get(root);
+  if (!seq) {
+    seq = heatmapRootSeq++;
+    heatmapRootIdMap.set(root, seq);
+  }
+  const cache: HeatmapRootCache = {
+    meshKey: `${modelType}:${seq}:${totalVerts}`,
+    totalVerts,
+    meshEntries,
     allPositions,
     allNormals,
+    lastResultKey: null,
+    hasComputedColors: false,
+  };
+  heatmapRootCache.set(root, cache);
+  return cache;
+}
+
+function ensureMeshCfdColorAttr(mesh: THREE.Mesh, count: number): THREE.BufferAttribute {
+  let cfdAttr = mesh.userData.cfdColorAttr as THREE.BufferAttribute | undefined;
+  if (!cfdAttr || cfdAttr.count !== count) {
+    const arr = new Uint8Array(count * 3);
+    // Neutral emerald baseline (Cp ~ 0) so immediate switch never flashes black
+    for (let i = 0; i < count; i++) {
+      arr[i * 3] = 52;
+      arr[i * 3 + 1] = 211;
+      arr[i * 3 + 2] = 153;
+    }
+    cfdAttr = new THREE.BufferAttribute(arr, 3, true);
+    mesh.userData.cfdColorAttr = cfdAttr;
+  }
+  return cfdAttr;
+}
+
+export function applySharedMaterialMode(
+  root: THREE.Group,
+  material: THREE.Material
+): void {
+  root.traverse((child) => {
+    if (!(child as THREE.Mesh).isMesh) return;
+    const mesh = child as THREE.Mesh;
+    if (!mesh.userData.originalMaterial) {
+      mesh.userData.originalMaterial = mesh.material;
+    }
+    if (mesh.userData.originalColorAttr && mesh.geometry.attributes.color !== mesh.userData.originalColorAttr) {
+      mesh.geometry.setAttribute('color', mesh.userData.originalColorAttr as THREE.BufferAttribute);
+    }
+    mesh.material = material;
+  });
+}
+
+/**
+ * Computes CFD Pressure Heatmap vertex colors via server-side `/api/cfd/3d/surface-heatmap`
+ * using cached body-space geometry and compact AFH8 Uint8 buffers for instant mode switches.
+ */
+export async function applyRemoteCfdPressureHeatmap(
+  root: THREE.Group,
+  metaWithoutVerts: Omit<SurfaceHeatmapMeta, 'vertexCount'>,
+  signal?: AbortSignal,
+  sharedHeatmapMat?: THREE.Material
+): Promise<void> {
+  const cache = getOrBuildHeatmapRootCache(root, metaWithoutVerts.modelType);
+  if (cache.totalVerts === 0 || signal?.aborted) return;
+
+  // Apply heatmap material immediately (0ms visual switch) using cached or neutral colors
+  for (const { mesh, count } of cache.meshEntries) {
+    const cfdAttr = ensureMeshCfdColorAttr(mesh, count);
+    if (mesh.geometry.attributes.color !== cfdAttr) {
+      mesh.geometry.setAttribute('color', cfdAttr);
+    }
+    if (sharedHeatmapMat) {
+      mesh.material = sharedHeatmapMat;
+    } else {
+      if (!mesh.userData.heatmapMaterial) {
+        mesh.userData.heatmapMaterial = createSharedHeatmapMaterial();
+      }
+      mesh.material = mesh.userData.heatmapMaterial as THREE.Material;
+    }
+  }
+
+  const desiredKey = [
+    metaWithoutVerts.modelType,
+    metaWithoutVerts.aoaDeg.toFixed(2),
+    metaWithoutVerts.cl.toFixed(3),
+    metaWithoutVerts.mach.toFixed(2),
+    (metaWithoutVerts.flapsDeg ?? 0).toFixed(1),
+    metaWithoutVerts.isStalled ? '1' : '0',
+  ].join('|');
+
+  if (cache.hasComputedColors && cache.lastResultKey === desiredKey) {
+    return;
+  }
+
+  const res = await computeSurfaceHeatmapRemoteFast(
+    {
+      ...metaWithoutVerts,
+      vertexCount: cache.totalVerts,
+      meshKey: cache.meshKey,
+    },
+    cache.allPositions,
+    cache.allNormals,
     signal
   );
 
   if (signal?.aborted) return;
 
-  for (const { mesh, count, offset } of meshEntries) {
+  for (const { mesh, count, offset } of cache.meshEntries) {
     const geo = mesh.geometry;
-    let colorAttr = geo.attributes.color as THREE.BufferAttribute | undefined;
-    if (!colorAttr || colorAttr.count !== count) {
-      colorAttr = new THREE.BufferAttribute(new Float32Array(count * 3), 3);
-      geo.setAttribute('color', colorAttr);
+    const cfdAttr = ensureMeshCfdColorAttr(mesh, count);
+    if (res.format === 'u8') {
+      const dstArr = cfdAttr.array as Uint8Array;
+      const srcSlice = (res.data as Uint8Array).subarray(offset * 3, (offset + count) * 3);
+      dstArr.set(srcSlice);
+    } else {
+      const dstArr = cfdAttr.array as Uint8Array;
+      const srcF32 = res.data as Float32Array;
+      const start = offset * 3;
+      for (let i = 0; i < count * 3; i++) {
+        dstArr[i] = Math.max(0, Math.min(255, Math.round(srcF32[start + i] * 255)));
+      }
     }
-    const dstArr = colorAttr.array as Float32Array;
-    const srcSlice = colors.subarray(offset * 3, (offset + count) * 3);
-    dstArr.set(srcSlice);
-    colorAttr.needsUpdate = true;
-
-    if (!mesh.userData.heatmapMaterial) {
-      mesh.userData.heatmapMaterial = new THREE.MeshStandardMaterial({
-        vertexColors: true,
-        roughness: 0.3,
-        metalness: 0.2,
-        side: THREE.DoubleSide,
-      });
+    cfdAttr.needsUpdate = true;
+    if (geo.attributes.color !== cfdAttr) {
+      geo.setAttribute('color', cfdAttr);
     }
-    mesh.material = mesh.userData.heatmapMaterial;
   }
+  cache.lastResultKey = desiredKey;
+  cache.hasComputedColors = true;
 }
 
 /**
@@ -573,6 +782,12 @@ export function restoreOriginalGlbMaterials(root: THREE.Group): void {
   root.traverse((child) => {
     if ((child as THREE.Mesh).isMesh) {
       const mesh = child as THREE.Mesh;
+      if (
+        mesh.userData.originalColorAttr &&
+        mesh.geometry.attributes.color !== mesh.userData.originalColorAttr
+      ) {
+        mesh.geometry.setAttribute('color', mesh.userData.originalColorAttr as THREE.BufferAttribute);
+      }
       if (mesh.userData.originalMaterial) {
         mesh.material = mesh.userData.originalMaterial;
       }
@@ -581,20 +796,36 @@ export function restoreOriginalGlbMaterials(root: THREE.Group): void {
 }
 
 /**
- * Applies wireframe shading to the GLB mesh
+ * Applies wireframe shading without mutating original PBR materials
  */
-export function applyWireframeShading(root: THREE.Group, enabled: boolean): void {
+export function applyWireframeShading(
+  root: THREE.Group,
+  enabled: boolean,
+  sharedWireMat?: THREE.Material
+): void {
+  if (!enabled) {
+    restoreOriginalGlbMaterials(root);
+    return;
+  }
+  if (sharedWireMat) {
+    applySharedMaterialMode(root, sharedWireMat);
+    return;
+  }
   root.traverse((child) => {
     if ((child as THREE.Mesh).isMesh) {
       const mesh = child as THREE.Mesh;
-      const mat = mesh.material;
-      if (Array.isArray(mat)) {
-        mat.forEach((m) => {
-          if ('wireframe' in m) (m as THREE.MeshStandardMaterial).wireframe = enabled;
-        });
-      } else if (mat && 'wireframe' in mat) {
-        (mat as THREE.MeshStandardMaterial).wireframe = enabled;
+      if (!mesh.userData.originalMaterial) {
+        mesh.userData.originalMaterial = mesh.material;
       }
+      if (!mesh.userData.wireframeMaterial) {
+        mesh.userData.wireframeMaterial = new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          wireframe: true,
+          transparent: true,
+          opacity: 0.78,
+        });
+      }
+      mesh.material = mesh.userData.wireframeMaterial as THREE.Material;
     }
   });
 }

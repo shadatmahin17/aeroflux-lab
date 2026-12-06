@@ -333,6 +333,15 @@ function UnifiedWorkstation({
   const [customAirfoilOverride, setCustomAirfoilOverride] = useState<CustomAirfoilOverride | null>(null);
   const [solveState3D, setSolveState3D] = useState<{ key: string; data: Solve3DResponse } | null>(null);
   const [solveFallbackKey3D, setSolveFallbackKey3D] = useState<string | null>(null);
+  const [effectProcessingState, setEffectProcessingState] = useState<{ busy: boolean; label: string }>({
+    busy: false,
+    label: '',
+  });
+  const handleEffectProcessingChange = useCallback((busy: boolean, label: string) => {
+    setEffectProcessingState((prev) =>
+      prev.busy === busy && prev.label === label ? prev : { busy, label }
+    );
+  }, []);
   const solveData3D = solveState3D?.data ?? null;
 
   // 2D LBM Airfoil state
@@ -402,7 +411,19 @@ function UnifiedWorkstation({
   // 3D parameter handlers
   const handleParam3DChange = useCallback(
     <K extends keyof SimulationParams>(key: K, value: SimulationParams[K]) => {
-      setParams3D((prev) => ({ ...prev, [key]: value }));
+      setParams3D((prev) => {
+        const next: SimulationParams = { ...prev, [key]: value };
+        if (key === 'show_heatmap') {
+          if (value === true) {
+            next.renderShading = 'cfdHeatmap';
+          } else if (prev.renderShading === 'cfdHeatmap') {
+            next.renderShading = 'pbr';
+          }
+        } else if (key === 'renderShading') {
+          next.show_heatmap = value === 'cfdHeatmap';
+        }
+        return next;
+      });
     },
     []
   );
@@ -860,6 +881,7 @@ function UnifiedWorkstation({
 
   const telemetrySynced3D =
     solveState3D?.key === solveKey3D || solveFallbackKey3D === solveKey3D;
+  const isSolvingTelemetry3D = labMode === '3d' && !telemetrySynced3D;
 
   const telemetry3D = useMemo<AeroTelemetry>(() => {
     if (solveData3D && solveData3D.resolvedModel.id === params3D.modelType) {
@@ -914,43 +936,40 @@ function UnifiedWorkstation({
 
     const controller = new AbortController();
     const capturedKey = solveKey3D;
-    const timer = window.setTimeout(() => {
-      void solve3DCfd(
-        {
-          modelType: params3D.modelType,
-          angle_of_attack: params3D.angle_of_attack,
-          airspeed_kts: params3D.airspeed_kts,
-          altitude_ft: params3D.altitude_ft,
-          flaps_deg: params3D.flaps_deg,
-          customAirfoil: activeCustomAirfoil3D,
-          customGlb: activeCustomGlb3D,
-          includeSweeps: true,
-        },
-        controller.signal
-      )
-        .then((res) => {
-          if (controller.signal.aborted) return;
-          setSolveState3D({ key: capturedKey, data: res });
-          useResultsStore.getState().setTelemetry3D(
-            res.telemetry,
-            res.alphaSweep.map((p) => ({
-              aoaDeg: p.alphaDeg,
-              cl: p.cl,
-              cd: p.cd,
-              ldRatio: p.ldRatio,
-              cdi: p.cdi,
-            }))
-          );
-        })
-        .catch((err: unknown) => {
-          if ((err as Error)?.name === 'AbortError') return;
-          setSolveFallbackKey3D(capturedKey);
-        });
-    }, 40);
+    void solve3DCfd(
+      {
+        modelType: params3D.modelType,
+        angle_of_attack: params3D.angle_of_attack,
+        airspeed_kts: params3D.airspeed_kts,
+        altitude_ft: params3D.altitude_ft,
+        flaps_deg: params3D.flaps_deg,
+        customAirfoil: activeCustomAirfoil3D,
+        customGlb: activeCustomGlb3D,
+        includeSweeps: true,
+      },
+      controller.signal
+    )
+      .then((res) => {
+        if (controller.signal.aborted) return;
+        setSolveState3D({ key: capturedKey, data: res });
+        useResultsStore.getState().setTelemetry3D(
+          res.telemetry,
+          res.alphaSweep.map((p) => ({
+            aoaDeg: p.alphaDeg,
+            cl: p.cl,
+            cd: p.cd,
+            ldRatio: p.ldRatio,
+            cdi: p.cdi,
+          }))
+        );
+      })
+      .catch((err: unknown) => {
+        if ((err as Error)?.name === 'AbortError') return;
+        setSolveFallbackKey3D(capturedKey);
+      });
 
     return () => {
       controller.abort();
-      window.clearTimeout(timer);
     };
   }, [
     labMode,
@@ -1391,6 +1410,14 @@ function UnifiedWorkstation({
               onResetCustomGlbToDefault={handleResetCustomGlbToDefault}
               onRefitFlowDomain={handleRefitFlowDomain}
               flowProfile={flowProfile3D}
+              isProcessingEffect={isSolvingTelemetry3D || effectProcessingState.busy}
+              processingEffectLabel={
+                effectProcessingState.busy
+                  ? effectProcessingState.label
+                  : isSolvingTelemetry3D
+                    ? 'Solving Flow…'
+                    : undefined
+              }
             />
           ) : (
             <form onSubmit={(e) => e.preventDefault()} className="flex flex-col gap-3">
@@ -1641,18 +1668,21 @@ function UnifiedWorkstation({
                     customGlbAsset={customGlbAsset}
                     customAirfoilCoords={activeCustomAirfoil3D?.coords ?? null}
                     onFlowProfileChange={setFlowProfile3D}
+                    onProcessingChange={handleEffectProcessingChange}
                   />
                 ) : (
                   <WindTunnelCanvas3D
                     params={params3D}
                     onParamChange={handleParam3DChange}
                     telemetry={telemetry3D}
+                    telemetrySynced={telemetrySynced3D}
                     isPaused={isPaused3D}
                     onOpenWebGL={webglSupported ? () => handleParam3DChange('renderEngine', 'webgl') : undefined}
                     onOpenModelInspector={() => setIsModelViewerOpen(true)}
                     customGlbCalibration={customGlbAsset?.calibration ?? null}
                     customAirfoilCoords={activeCustomAirfoil3D?.coords ?? null}
                     customGlbGeometryHash={customGlbAsset?.geometryHash ?? null}
+                    onProcessingChange={handleEffectProcessingChange}
                   />
                 )}
               </div>

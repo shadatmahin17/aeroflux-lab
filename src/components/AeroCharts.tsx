@@ -80,29 +80,26 @@ export const AeroCharts: React.FC<AeroChartsProps> = ({
   useEffect(() => {
     if (solveData !== undefined) return;
     const ac = new AbortController();
-    const timer = window.setTimeout(() => {
-      void solve3DCfd(
-        {
-          modelType,
-          angle_of_attack: currentAoa,
-          airspeed_kts: airspeedKts,
-          altitude_ft: altitudeFt,
-          flaps_deg: flapsDeg,
-          customAirfoil,
-          customGlb,
-          includeSweeps: true,
-        },
-        ac.signal
-      )
-        .then((res) => {
-          if (!ac.signal.aborted) setLocalSolveData(res);
-        })
-        .catch(() => {
-          // ignore aborts / transient unmount errors
-        });
-    }, 60);
+    void solve3DCfd(
+      {
+        modelType,
+        angle_of_attack: currentAoa,
+        airspeed_kts: airspeedKts,
+        altitude_ft: altitudeFt,
+        flaps_deg: flapsDeg,
+        customAirfoil,
+        customGlb,
+        includeSweeps: true,
+      },
+      ac.signal
+    )
+      .then((res) => {
+        if (!ac.signal.aborted) setLocalSolveData(res);
+      })
+      .catch(() => {
+        // ignore aborts / transient unmount errors
+      });
     return () => {
-      window.clearTimeout(timer);
       ac.abort();
     };
   }, [
